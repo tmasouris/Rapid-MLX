@@ -37,8 +37,99 @@ open "$HOME/Applications/Rapid-MLX Private.app"
 
 The pull is optional and downloads several GB. Choose a model appropriate for
 your memory. Use a fresh destination for each app build; do not merge an old
-bundle into a new one. For updates, pull this branch with `git pull --ff-only`
-from its checkout, review the changes, then repeat the build and install.
+bundle into a new one.
+
+## Merge upstream updates into the private branch
+
+Run these commands from the repository root. `origin` is your fork;
+`upstream` is the original project. A merge preserves your existing commits,
+but even a conflict-free merge can introduce new reporting or network calls.
+Review the result before committing, installing or pushing it.
+
+### 1. Check the remotes
+
+Run `git remote -v`. Confirm `origin` points to `tmasouris/Rapid-MLX`.
+The single-branch clone above does not create `upstream`. Only if it is
+missing, run this once:
+
+```bash
+git remote add upstream https://github.com/raullenchai/Rapid-MLX.git
+```
+
+### 2. Prepare a recoverable merge
+
+Run `git status --short` first. Stop if it lists any files. Run each command
+below in order, stopping on errors. The backup branch stays local.
+
+```bash
+git switch feat/strip-telemetry
+git pull --ff-only origin feat/strip-telemetry
+git fetch upstream main
+git branch "backup/strip-telemetry-$(git rev-parse --short HEAD)-$(date +%Y%m%d-%H%M%S)"
+git merge --no-ff --no-commit upstream/main
+```
+
+If Git says `Already up to date`, there is nothing to merge. Otherwise,
+`--no-commit` pauses for review. To cancel before committing, run
+`git merge --abort`. Do not reset your branch to `upstream/main`.
+
+### 3. Resolve conflicts and verify privacy
+
+Run `git status`. For conflicts, `ours` is the private branch and `theirs`
+is upstream. Reconcile each file manually, keeping the privacy restrictions
+while incorporating relevant fixes. Stage each resolution with `git add -- path/to/file`.
+Do not accept either side wholesale. Review automatically merged files too:
+
+```bash
+git diff --cached --stat
+git diff --cached --check
+git diff --cached -G 'telemetry|analytics|posthog|https?://|URLSession|socket|web_search|[Uu]pdate[Cc]heck'
+git diff --cached
+```
+
+Check new dependencies, startup hooks, subprocesses and packaging scripts
+before running any updated code. Verify that reporting and updates stay off,
+CLI networking stays local except for explicit pulls, and Desktop search still
+requires both switches. The filtered diff is a shortcut, not a complete audit.
+
+In a development checkout with the test dependencies installed, run:
+
+```bash
+uv run --no-sync pytest -q tests/test_private_build.py
+swift build --package-path apps/rapid-mac
+swift test --package-path apps/rapid-mac --filter PrivateBuildTests
+```
+
+The Swift tests require full Xcode. If checks fail or cannot run, resolve that
+before publishing. Tests alone cannot establish that no new traffic exists;
+check outbound logs with search off, during a pull, and with search enabled.
+
+### 4. Publish the reviewed merge
+
+```bash
+git status
+git commit -m "Merge upstream main and retain private network policy"
+git push origin feat/strip-telemetry
+```
+
+If the push is rejected, fetch and review the fork's changes. Do not force-push.
+
+## Update the installed app and CLI
+
+If you just committed and pushed the reviewed merge, your checkout is already
+current. Otherwise, start from a clean checkout and pull the latest reviewed
+changes from your fork:
+
+```bash
+git switch feat/strip-telemetry
+git pull --ff-only origin feat/strip-telemetry
+git log -1 --oneline
+```
+
+Confirm the commit matches the reviewed fork head. Quit Desktop and stop the
+old service, then repeat the build and install steps above starting at
+`uv python install 3.12`. Pulling source does not update the installed app
+or CLI. Keep the existing model cache.
 
 ## Network behavior
 
