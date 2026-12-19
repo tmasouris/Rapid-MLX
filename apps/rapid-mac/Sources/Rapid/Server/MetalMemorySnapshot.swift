@@ -77,7 +77,7 @@ struct MetalMemoryClient {
     }
 
     var session: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
+        let configuration = LocalNetwork.configuration()
         configuration.timeoutIntervalForRequest = 3
         configuration.timeoutIntervalForResource = 3
         return URLSession(configuration: configuration)

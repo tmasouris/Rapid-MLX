@@ -20,9 +20,7 @@ struct WebSearchProviderDescriptor: Sendable {
     /// Settings key row links here so the user lands one click from
     /// a usable key instead of on a marketing page. Issue #193.
     let keyDashboardURL: URL?
-    /// The provider cannot run without a key. At dispatch a
-    /// requiresKey provider with no stored key falls back to the
-    /// keyless chain (Keenable → DuckDuckGo).
+    /// The provider cannot run without a key.
     let requiresKey: Bool
     /// The provider can use a key at all. True for every
     /// requiresKey provider, and for Keenable — where the key is
@@ -56,8 +54,7 @@ struct WebSearchProviderDescriptor: Sendable {
 ///     card-free tier in Feb 2026: every plan now requires a card on
 ///     file and auto-bills overage (issue #2043), so it is no longer
 ///     pitched as a free upgrade.
-///   * **DuckDuckGo** — the original v0.3 scrape backend, demoted to
-///     backstop: its free HTML endpoint throttles per IP after a
+///   * **DuckDuckGo** — its free HTML endpoint throttles per IP after a
 ///     handful of searches (measured 2026-08-05) and result quality
 ///     is poor. Kept because it needs nothing and never bills.
 ///
@@ -141,7 +138,7 @@ enum WebSearchProvider: String, CaseIterable, Codable, Identifiable, Sendable {
             // for the problem must not be told the backend is fine.
             return WebSearchProviderDescriptor(
                 displayName: "DuckDuckGo",
-                subtitle: "No key required. Backstop only — throttled after a few searches, and result quality is poor.",
+                subtitle: "No key required. Throttled after a few searches, and result quality is poor.",
                 keyConsoleURL: nil,
                 keyDashboardURL: nil,
                 requiresKey: false,
@@ -368,9 +365,7 @@ final class WebSearchConfig {
     }
 
     /// True if the currently-selected provider has a usable key
-    /// (or doesn't need one). Drives the "Effective backend" hint
-    /// in Settings — when this is false, the tool will fall back
-    /// to the keyless chain (Keenable) at dispatch time.
+    /// (or doesn't need one).
     var currentProviderUsable: Bool {
         !provider.requiresKey || apiKey(for: provider) != nil
     }

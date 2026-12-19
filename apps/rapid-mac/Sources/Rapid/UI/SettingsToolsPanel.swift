@@ -3,14 +3,9 @@ import SwiftUI
 /// Settings → Tools. Owns everything about the built-in tools the model can
 /// call:
 ///
-///   * Per-tool on/off switches (persisted in ``UserDefaults`` by
-///     ``ChatViewModel.setToolEnabled``). A disabled tool is stripped from the
-///     request body AND refused at dispatch, so a model that names it anyway
-///     gets a clean error instead of a silent run.
+///   * Session-only agent and search switches, plus document preferences.
 ///   * The ``web_search`` backend + its API key. Keys live in the Keychain
 ///     (``WebSearchConfig``), never in UserDefaults.
-///   * The ``browse`` approval mode — per-fetch prompt (default) or
-///     auto-approve for unattended use.
 struct SettingsToolsPanel: View {
     @Environment(ChatViewModel.self) private var chat
     @Environment(WebSearchConfig.self) private var webSearch
@@ -44,8 +39,9 @@ struct SettingsToolsPanel: View {
                 emphasis: .page
             )
             toolsSection
-            webSearchSection
-            browseSection
+            if chat.agentSession.searchEnabled {
+                webSearchSection.onDisappear { resetKeyDraft() }
+            }
             embeddedAPISection
         }
     }
@@ -54,6 +50,26 @@ struct SettingsToolsPanel: View {
 
     private var toolsSection: some View {
         SettingsSection(String(localized: "Available tools")) {
+            @Bindable var session = chat.agentSession
+            Toggle(isOn: $session.enabled) {
+                SettingsRowLabel(
+                    title: String(localized: "Agent Mode"),
+                    description: String(localized: "Off at launch. Turning this off also turns off Web Search.")
+                )
+            }
+            .toggleStyle(TrailingSettingsToggleStyle())
+            SettingsRowDivider()
+            Toggle(isOn: Binding(
+                get: { session.searchEnabled }, set: { session.setSearchEnabled($0) }
+            )) {
+                SettingsRowLabel(
+                    title: String(localized: "Web Search"),
+                    description: String(localized: "Send model-generated queries to the selected provider. Never used in temporary chats.")
+                )
+            }
+            .toggleStyle(TrailingSettingsToggleStyle())
+            .disabled(!session.enabled)
+            SettingsRowDivider()
             let definitions = chat.builtinDefinitions
             ForEach(Array(definitions.enumerated()), id: \.element.function.name) { index, def in
                 if index > 0 { SettingsRowDivider() }
@@ -390,13 +406,9 @@ struct SettingsToolsPanel: View {
         }
     }
 
-    /// What an empty key slot means depends on the provider: a
-    /// key-REQUIRING backend silently degrades to the keyless chain
-    /// at dispatch, while Keenable just keeps using the shared pool.
-    /// Static + internal so the copy is pinned by tests.
     static func noKeyCaption(for provider: WebSearchProvider) -> String {
         if provider.requiresKey {
-            return String(localized: "No key stored — searches fall back to Keenable until you save one.")
+            return String(localized: "Save a key to search with this provider.")
         }
         return String(localized: "No key stored — \(provider.displayName) works without one; a free key lifts the shared rate limit.")
     }

@@ -55,7 +55,7 @@ struct AudioClient {
     static let requestTimeout: TimeInterval = 30 * 60
 
     static let sharedSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
+        let config = LocalNetwork.configuration()
         config.timeoutIntervalForRequest = requestTimeout
         config.timeoutIntervalForResource = requestTimeout
         return URLSession(configuration: config)

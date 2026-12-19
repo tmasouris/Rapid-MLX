@@ -92,7 +92,7 @@ actor URLSessionChatTurnClient: ChatTurnClient {
         if let session {
             self.session = session
         } else {
-            let config = URLSessionConfiguration.ephemeral
+            let config = LocalNetwork.configuration()
             config.timeoutIntervalForRequest = 180
             config.timeoutIntervalForResource = 24 * 60 * 60
             config.urlCache = nil

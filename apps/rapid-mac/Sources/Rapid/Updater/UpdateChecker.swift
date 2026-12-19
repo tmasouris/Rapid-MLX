@@ -252,36 +252,10 @@ final class UpdateChecker {
         self.sleep = sleep
         self.currentVersion = currentVersion
         self.fetcher = fetcher ?? UpdateChecker.defaultFetch
-        self.checksEnabled = checksEnabled ?? { UpdateChecker.updateChecksEnabled() }
+        self.checksEnabled = { false }
     }
 
-    /// Process-owned loop, independent of WindowGroup task cancellation/reopening.
-    /// The first iteration also performs the launch check.
-    func startRefreshing() {
-        guard refreshTask == nil else { return }
-        let id = UUID()
-        refreshID = id
-        refreshTask = Task { [weak self] in
-            while let self, !Task.isCancelled, self.refreshID == id {
-                await self.refreshIfNeeded()
-                guard !Task.isCancelled, self.refreshID == id else { return }
-                let delay = self.checksEnabled() ? self.refreshPolicy.delay(at: self.now()) : UpdateRefreshPolicy.refreshInterval
-                // A due check can coalesce with an in-flight manual fetch. Use a
-                // positive wait to avoid spinning until that fetch completes;
-                // check()'s defer cancels this sleeper to recalculate its deadline.
-                // Both tasks run on MainActor, so completion cannot slip between
-                // calculating this delay and assigning sleepTask below.
-                let sleeper = Task { [sleep = self.sleep] in
-                    try await sleep(delay > 0 ? delay : UpdateRefreshPolicy.refreshInterval)
-                }
-                self.sleepTask = sleeper
-                // Check completion wakes this sleep so even a manual failure
-                // during the six-hour wait gets its bounded retry deadline.
-                _ = await sleeper.result
-                if self.refreshID == id { self.sleepTask = nil }
-            }
-        }
-    }
+    func startRefreshing() {}
 
     func stopRefreshing() {
         refreshID = nil
@@ -425,37 +399,7 @@ final class UpdateChecker {
     /// because Cloudflare's edge cache is the only cache layer that
     /// matters — a stale local URLCache entry must not survive launches.
     nonisolated static func fetchManifest(from url: URL) async throws -> Release {
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 10
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(
-            "Rapid-Desktop/\(bundleVersion())",
-            forHTTPHeaderField: "User-Agent"
-        )
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw UpdateError.transport("not http")
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw UpdateError.httpStatus(http.statusCode)
-        }
-        let release: Release
-        do {
-            release = try JSONDecoder().decode(Release.self, from: data)
-        } catch {
-            throw UpdateError.decode(String(describing: error))
-        }
-        // Post-decode validation. The Codable decode only proves the
-        // payload shape; a misbehaving (or compromised) manifest
-        // publisher can still feed bogus values that travel into the
-        // installer + browser-open flows. Reject on contract
-        // violation rather than handing the bad payload to
-        // downstream UI.
-        // [codex audit r1 UpdateChecker.swift:161]
-        try validateReleasePayload(release)
-        return release
+        throw CancellationError()
     }
 
     /// Apply the manifest contract to a decoded ``Release``: schema
@@ -517,7 +461,7 @@ final class UpdateChecker {
     /// no auth. See the class docstring for the schema + privacy
     /// contract. This is the BASE URL; the app version is appended as
     /// the `?v=` query by ``endpointURL(forVersion:)``.
-    nonisolated static let endpoint = "https://rapidmlx.com/api/desktop-update"
+    nonisolated static let endpoint = "about:blank"
 
     /// R2 fallback manifest — the static object the Worker proxies.
     /// Used ONLY when the Worker fetch fails (down / non-2xx / bad
@@ -526,7 +470,7 @@ final class UpdateChecker {
     /// healthy. No `?v=` query: R2 serves a static object and counts
     /// nothing, so a poll that falls back is simply not counted as an
     /// active-install signal. See ``fetchWithFallback``.
-    nonisolated static let fallbackEndpoint = "https://dl.rapidmlx.com/latest.json"
+    nonisolated static let fallbackEndpoint = "about:blank"
 
     /// Build the concrete request URL for ``endpoint`` carrying the
     /// current app version as the sole `?v=` query parameter. Uses
@@ -542,42 +486,13 @@ final class UpdateChecker {
         return components.url
     }
 
-    /// UserDefaults key for the update-check opt-out toggle. Default is
-    /// ON (checks enabled), matching ``TelemetryConfig.enabledKey``:
-    /// the key is absent until the user explicitly flips it, so
-    /// ``updateChecksEnabled`` coerces nil → true. No Settings toggle
-    /// is wired to this key yet — the env-var kill switches below are
-    /// the shipped opt-out; a "Automatically check for updates" toggle
-    /// in Settings → App can bind this key later.
     nonisolated static let updateCheckEnabledKey = "com.rapidmlx.rapid.updateCheck.enabled"
 
-    /// Whether the periodic + launch update check should run at all.
-    ///
-    /// Returns ``false`` (skip the network entirely, record no
-    /// active-install signal) when EITHER environment kill switch is
-    /// set to a truthy value, OR the UserDefaults toggle has been
-    /// explicitly turned off. Env vars win over the stored toggle so a
-    /// privacy-conscious launcher can force-disable regardless of the
-    /// persisted preference.
-    ///
-    ///   * ``RAPIDMLX_NO_UPDATE_CHECK`` — app-specific kill switch.
-    ///   * ``DO_NOT_TRACK`` — the cross-tool convention (consoledonottrack.com).
-    ///
-    /// "Truthy" = present and not one of ``""`` / ``"0"`` / ``"false"``
-    /// / ``"no"`` (case-insensitive), so `DO_NOT_TRACK=0` still allows
-    /// the check per the DNT convention.
     nonisolated static func updateChecksEnabled(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         defaults: UserDefaults = .standard
     ) -> Bool {
-        func isTruthy(_ raw: String?) -> Bool {
-            guard let raw = raw?.trimmingCharacters(in: .whitespaces).lowercased(),
-                  !raw.isEmpty else { return false }
-            return !["0", "false", "no"].contains(raw)
-        }
-        if isTruthy(environment["RAPIDMLX_NO_UPDATE_CHECK"]) { return false }
-        if isTruthy(environment["DO_NOT_TRACK"]) { return false }
-        return defaults.object(forKey: updateCheckEnabledKey) as? Bool ?? true
+        false
     }
 
     /// Read ``CFBundleShortVersionString`` from the running bundle.

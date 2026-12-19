@@ -412,7 +412,7 @@ final class CUAServerManager {
             do {
                 var healthRequest = URLRequest(url: healthURL)
                 healthRequest.timeoutInterval = 1
-                let (healthData, healthResponse) = try await URLSession.shared.data(for: healthRequest)
+                let (healthData, healthResponse) = try await LocalNetwork.session.data(for: healthRequest)
                 if (healthResponse as? HTTPURLResponse)?.statusCode == 200,
                    let payload = try? JSONSerialization.jsonObject(with: healthData) as? [String: Any],
                    payload["ready"] as? Bool == true,
@@ -421,7 +421,7 @@ final class CUAServerManager {
                     var request = URLRequest(url: capabilitiesURL)
                     request.timeoutInterval = 1
                     request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-                    let (_, response) = try await URLSession.shared.data(for: request)
+                    let (_, response) = try await LocalNetwork.session.data(for: request)
                     if (response as? HTTPURLResponse)?.statusCode == 200 { return true }
                 }
             } catch {

@@ -519,7 +519,7 @@ private final class ChatOwnerControlTransport: @unchecked Sendable {
         if let session {
             self.session = session
         } else {
-            let configuration = URLSessionConfiguration.ephemeral
+            let configuration = LocalNetwork.configuration()
             configuration.timeoutIntervalForRequest = 2
             configuration.timeoutIntervalForResource = 5
             configuration.urlCache = nil

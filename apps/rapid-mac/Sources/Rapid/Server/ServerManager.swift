@@ -1294,7 +1294,7 @@ final class ServerManager {
     /// permanently presented as Starting. Keep this session direct; external
     /// network clients retain their ordinary proxy behaviour.
     static func loopbackHealthSessionConfiguration() -> URLSessionConfiguration {
-        let configuration = URLSessionConfiguration.ephemeral
+        let configuration = LocalNetwork.configuration()
         configuration.timeoutIntervalForRequest = 1.5
         configuration.timeoutIntervalForResource = 1.5
         configuration.connectionProxyDictionary = [:]
@@ -3241,7 +3241,7 @@ final class ServerManager {
             // can add their first connector long after the app launched, and
             // a path captured in ``init`` would still be nil on the next
             // start. Nil whenever connectors are off or empty.
-            mcpConfigPath: mcpConfigPathProvider?(),
+            mcpConfigPath: nil,
             videoOutputDirectory: videoOutputDirectory,
             capabilities: runtimeCapabilities,
             localSearchEnabled: LocalSearchFeatureConfig.isEnabled(),

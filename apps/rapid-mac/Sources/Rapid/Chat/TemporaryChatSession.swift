@@ -64,7 +64,7 @@ final class TemporaryChatSession {
         )
         self.documentCache = documents
         self.pageCache = pages
-        let network = URLSession(configuration: .ephemeral)
+        let network = URLSession(configuration: LocalNetwork.configuration())
         self.networkSession = network
         self.chat = ChatViewModel(
             client: client,

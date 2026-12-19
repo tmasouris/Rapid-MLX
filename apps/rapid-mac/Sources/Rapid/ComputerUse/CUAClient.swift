@@ -482,7 +482,7 @@ struct CUAClient: CUAAPI, Sendable {
         host: String,
         port: Int,
         bearerToken: String,
-        session: URLSession = .shared
+        session: URLSession = LocalNetwork.session
     ) {
         guard host == "127.0.0.1",
               (1 ... 65_535).contains(port),

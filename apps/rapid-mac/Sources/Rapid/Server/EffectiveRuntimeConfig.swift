@@ -126,7 +126,7 @@ struct EffectiveRuntimeConfigClient: Sendable {
     func fetch(
         port: Int,
         bearer: String?,
-        session: URLSession = .shared
+        session: URLSession = LocalNetwork.session
     ) async -> EffectiveRuntimeConfigSnapshot? {
         guard let url = URL(string: "http://127.0.0.1:\(port)/v1/runtime/config")
         else { return nil }

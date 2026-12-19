@@ -443,7 +443,7 @@ struct ShareComputeLedgerClient: Sendable {
     /// a process-wide cookie store, and it writes responses into a shared
     /// on-disk cache.
     var transport: @Sendable (URLRequest) async throws -> (Data, URLResponse) = {
-        try await ShareComputeLedgerClient.session.data(for: $0)
+        _ in throw URLError(.notConnectedToInternet)
     }
 
     // MARK: Hardened session

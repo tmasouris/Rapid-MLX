@@ -2,7 +2,7 @@ import Foundation
 
 /// The ``web_search`` tool. Dispatches to the configured
 /// ``WebSearchProvider`` (Keenable keyless by default; Parallel /
-/// Tavily / Brave with a key; DuckDuckGo scrape as the backstop) and
+/// Tavily / Brave with a key; DuckDuckGo scrape when selected) and
 /// returns the top N results as a plain-text bulleted list the model
 /// can quote from. No raw HTML, no link tracking — just title + URL
 /// + snippet per result, identically shaped whatever backend
@@ -48,17 +48,7 @@ enum WebSearchTool {
     ///   * ``.parallel`` — JSON API, ``x-api-key`` header
     ///   * ``.tavily`` — JSON API, key in body
     ///   * ``.brave`` — JSON API, ``X-Subscription-Token`` header
-    ///   * ``.duckduckgo`` — HTML scrape, no key (backstop)
-    ///
-    /// When a key-requiring provider is configured but the user
-    /// hasn't pasted a key yet, we silently fall back to the keyless
-    /// Keenable pool with a one-line hint appended to the
-    /// model-visible result so the assistant can tell the user
-    /// what's going on (and so the fallback isn't completely
-    /// invisible). This matches the "no broken state" promise the
-    /// rest of the app makes — the search keeps working even if the
-    /// API key slot is empty. If Keenable itself is unreachable, the
-    /// DuckDuckGo scrape is the backstop of last resort.
+    ///   * ``.duckduckgo`` — HTML scrape, no key
     static func run(
         arguments: String,
         provider: WebSearchProvider,
@@ -86,20 +76,19 @@ enum WebSearchTool {
                 )
             ])
         }
-        let plan = dispatchPlan(provider: provider, hasKey: apiKey != nil)
+        let plan = dispatchPlan(provider: provider, hasKey: apiKey?.isEmpty == false)
+        if let error = plan.fallbackNote {
+            return ToolCallResult(toolCallID: "", content: error, isError: true, executed: false)
+        }
         switch plan.effective {
         case .keenable:
-            // ``apiKey`` belongs to the SELECTED provider. It only
-            // reaches the Keenable runner when Keenable is the
-            // selected provider — on a no-key fallback from a keyed
-            // backend it is nil by construction.
             return await runKeenable(
                 query: q,
-                apiKey: plan.effective == provider ? apiKey : nil,
-                fallbackNote: plan.fallbackNote
+                apiKey: apiKey,
+                fallbackNote: nil
             )
         case .duckduckgo:
-            return await runDuckDuckGo(query: q, fallbackNote: plan.fallbackNote)
+            return await runDuckDuckGo(query: q, fallbackNote: nil)
         case .parallel:
             return await runParallel(query: q, apiKey: apiKey ?? "")
         case .brave:
@@ -109,11 +98,6 @@ enum WebSearchTool {
         }
     }
 
-    /// Pure dispatch decision, extracted so the fallback contract is
-    /// unit-testable without touching the network: a key-REQUIRING
-    /// provider with no stored key degrades to the keyless Keenable
-    /// pool, with a model-visible note naming both the situation and
-    /// the remedy.
     static func dispatchPlan(
         provider: WebSearchProvider,
         hasKey: Bool
@@ -122,8 +106,8 @@ enum WebSearchTool {
             return (provider, nil)
         }
         return (
-            .keenable,
-            "Note: \(provider.displayName) is selected but no API key is set — falling back to Keenable. Open Settings → Tools → Web search to paste a key."
+            provider,
+            "web_search error: \(provider.displayName) needs an API key in Settings > Tools."
         )
     }
 
@@ -358,11 +342,7 @@ enum WebSearchTool {
     }
 
     /// Keenable runner (#2041). Keyless by default (public JSON-RPC
-    /// pool); keyed REST when the user stored a key. Unlike the
-    /// keyed backends, transport-level failure here does NOT surface
-    /// as an error: Keenable is the zero-setup default, so its
-    /// outages degrade to the DuckDuckGo backstop with a
-    /// model-visible note — the "no broken state" promise again.
+    /// pool); keyed REST when the user stored a key.
     /// Key problems (401/402/403/429 on the keyed path) still
     /// surface loudly: the user pasted that key and must hear about
     /// its rejection or quota state rather than silently burning
@@ -399,7 +379,7 @@ enum WebSearchTool {
         do {
             let (data, response) = try await transport(request)
             guard let http = response as? HTTPURLResponse else {
-                return await duckDuckGoBackstop(query: q, fallbackNote: fallbackNote)
+                return keenableUnavailable()
             }
             switch http.statusCode {
             case 200..<300:
@@ -410,7 +390,7 @@ enum WebSearchTool {
                     // Schema drift / error envelope — same degrade
                     // path as unreachable: the user shouldn't eat an
                     // error for a backend they never chose.
-                    return await duckDuckGoBackstop(query: q, fallbackNote: fallbackNote)
+                    return keenableUnavailable()
                 }
                 return formatOutput(query: q, provider: .keenable, results: results, fallbackNote: fallbackNote)
             // NB: ``where`` binds per-pattern in Swift, so it must be
@@ -444,21 +424,15 @@ enum WebSearchTool {
                     failureKind: .webSearchKeyRateLimited
                 )
             default:
-                // Keyless 429 (shared pool exhausted), 5xx, or any
-                // other transport-level answer: degrade.
-                return await duckDuckGoBackstop(query: q, fallbackNote: fallbackNote)
+                return keenableUnavailable()
             }
         } catch {
-            return await duckDuckGoBackstop(query: q, fallbackNote: fallbackNote)
+            return keenableUnavailable()
         }
     }
 
-    /// Last hop of the keyless chain: run the DuckDuckGo scrape and
-    /// tell the model why it's seeing the backstop.
-    private static func duckDuckGoBackstop(query q: String, fallbackNote: String?) async -> ToolCallResult {
-        let backstopNote = "Note: Keenable was unavailable for this search — the DuckDuckGo backstop answered instead."
-        let combined = [fallbackNote, backstopNote].compactMap { $0 }.joined(separator: "\n")
-        return await runDuckDuckGo(query: q, fallbackNote: combined)
+    private static func keenableUnavailable() -> ToolCallResult {
+        ToolCallResult(toolCallID: "", content: "web_search error: Keenable unavailable.", isError: true)
     }
 
     /// Parallel runner (#2042). Standard keyed backend: account

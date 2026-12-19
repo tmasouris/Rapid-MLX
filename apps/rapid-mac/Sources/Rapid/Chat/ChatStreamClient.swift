@@ -159,6 +159,7 @@ struct ChatStreamClient {
         let frequencyPenalty: Double
         let presencePenalty: Double
         let tools: [ToolDefinition]?
+        private let allowsWebSearch: Bool
         /// #161: when ``false`` the wire body carries
         /// ``chat_template_kwargs: {enable_thinking: false}`` so the
         /// chat template skips the hybrid ``<think>...</think>``
@@ -183,13 +184,16 @@ struct ChatStreamClient {
         /// unsupported-tools validation.
         var wireTools: [ToolDefinition]? {
             guard alias != Self.glm53TensorFoldAlias else { return nil }
-            return tools?.isEmpty == false ? tools : nil
+            let local = tools?.filter {
+                $0.function.name == "read_document" || (allowsWebSearch && $0.function.name == "web_search")
+            }
+            return local?.isEmpty == false ? local : nil
         }
 
         var wireToolChoice: Wire.ToolChoice? {
             Wire.ToolChoice.resolve(
                 hasTools: wireTools?.isEmpty == false,
-                forcedTool: wireTools == nil ? nil : forcedTool
+                forcedTool: forcedTool == "read_document" ? forcedTool : nil
             )
         }
 
@@ -219,12 +223,14 @@ struct ChatStreamClient {
             frequencyPenalty: Double = 0.0,
             presencePenalty: Double = 0.0,
             tools: [ToolDefinition]? = nil,
+            allowsWebSearch: Bool = false,
             enableThinking: Bool = false,
             forcedTool: String? = nil,
             supportsImageInput: Bool? = nil,
             cachePersist: Bool? = nil
         ) {
             self.alias = alias
+            self.allowsWebSearch = allowsWebSearch
             self.cachePersist = cachePersist
             let modelMessages = messages.filter { $0.wireVisibility == .model }
             var imageMessageIndex: Int?
@@ -323,7 +329,7 @@ struct ChatStreamClient {
     ///     length) is what fires; this cap only backstops a pathological
     ///     never-ending stream.
     static let sharedSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
+        let config = LocalNetwork.configuration()
         config.timeoutIntervalForRequest = 180
         config.timeoutIntervalForResource = 600
         return URLSession(configuration: config)

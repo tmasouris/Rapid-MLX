@@ -113,7 +113,7 @@ final class MenuBarResourceMonitor {
     private let statusClient: MetalMemoryClient
 
     init(residencyClient: ServerResidencyClient? = nil, statusClient: MetalMemoryClient = MetalMemoryClient()) {
-        let config = URLSessionConfiguration.ephemeral
+        let config = LocalNetwork.configuration()
         config.timeoutIntervalForRequest = 3
         config.timeoutIntervalForResource = 3
         self.residencyClient = residencyClient ?? ServerResidencyClient(session: URLSession(configuration: config))

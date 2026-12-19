@@ -205,6 +205,13 @@ final class ChatViewModel {
     /// request shape (we send no ``tools:`` field and the server emits plain
     /// content), which is what unit tests and the no-tools build get.
     let tools: any ToolRegistry
+    let agentSession = AgentSession()
+
+    private var turnTools: any ToolRegistry {
+        guard persistsConversations, agentSession.searchEnabled,
+              let builtin = tools as? BuiltinToolRegistry else { return tools }
+        return BuiltinToolRegistry.AgentTurn(builtin, session: agentSession)
+    }
 
     /// Hard cap on tool executions within a single user turn. Three leaves
     /// room for the useful search → open page → refine pattern without making
@@ -480,7 +487,15 @@ final class ChatViewModel {
         self.ownerClientFactory = ownerClientFactory
         self.ownerWorkspace = ownerWorkspace
         self.ownerDeletions = OwnerConversationDeletion(url: persistsConversations ? OwnerConversationDeletion.companionURL(for: conversationStoreURL) : nil, clientProvider: ownerClientFactory ?? { try await ChatOwnerConnection.existingDeletionClient() })
-        self.tools = tools
+        let localTools: any ToolRegistry
+        if let composite = tools as? CompositeToolRegistry {
+            localTools = composite.builtin
+        } else if let builtin = tools as? BuiltinToolRegistry {
+            localTools = builtin
+        } else {
+            localTools = EmptyToolRegistry()
+        }
+        self.tools = localTools
         self.toolDefaults = toolDefaults
         self.sampling = sampling
         self.customInstructions = customInstructions ?? CustomInstructionsConfig()
@@ -495,7 +510,7 @@ final class ChatViewModel {
         self.generatesTitles = generatesTitles
         // Absent preferences enable tools; explicit stored false disables them.
         var disabled = Set<String>()
-        for def in tools.definitions {
+        for def in localTools.definitions {
             let name = def.function.name
             let enabled = toolDefaults.object(forKey: Self.toolEnabledKey(name)) as? Bool
                 ?? true
@@ -536,6 +551,7 @@ final class ChatViewModel {
     /// Toggle a tool from the UI. Persists to ``UserDefaults`` so the choice
     /// survives an app restart.
     func setToolEnabled(_ name: String, _ enabled: Bool) {
+        guard builtinDefinitions.contains(where: { $0.function.name == name }) else { return }
         toolDefaults.set(enabled, forKey: Self.toolEnabledKey(name))
         if enabled {
             disabledTools.remove(name)
@@ -548,22 +564,12 @@ final class ChatViewModel {
     /// toggled off. Computed every send so a mid-session toggle takes effect on
     /// the next turn without re-initialising the chat loop.
     var enabledDefinitions: [ToolDefinition] {
-        tools.definitions.filter { !disabledTools.contains($0.function.name) }
+        turnTools.definitions.filter { !disabledTools.contains($0.function.name) }
     }
 
     /// Just the built-in tools, for Settings → Tools.
-    ///
-    /// Issue #1716: since the registry became a ``CompositeToolRegistry``,
-    /// ``tools/definitions`` also carries connector tools. Those get their own
-    /// switch in Settings → Experimental, backed by a different defaults key
-    /// (``MCPToolRegistry``). Listing them in both panels would give one tool
-    /// two independent off switches — flip the wrong one and the tool stays
-    /// live with no indication why. Each surface owns exactly its own set.
-    ///
-    /// Falls back to the whole registry when it isn't a composite, which is
-    /// what unit tests and the dev-snapshot harness construct.
     var builtinDefinitions: [ToolDefinition] {
-        (tools as? CompositeToolRegistry)?.builtin.definitions ?? tools.definitions
+        tools.definitions
     }
 
     // MARK: - Conversation history (M3)
@@ -1546,6 +1552,7 @@ final class ChatViewModel {
         let globalInstruction = customInstructions.global
         let chatInstruction = conversationInstructions
         let memoryContext = memoryStore?.formattedForPrompt()
+        let registry = turnTools
         inflight = Task { [weak self] in
             guard let self else { return }
 
@@ -1610,6 +1617,7 @@ final class ChatViewModel {
                 return
             }
             await self.runToolLoop(
+                registry: registry,
                 alias: alias,
                 initialPlaceholder: placeholderIndex,
                 epoch: epoch,
@@ -2932,6 +2940,7 @@ final class ChatViewModel {
     /// body, and the transcript is silently context-window trimmed (ChatGPT /
     /// Claude desktop behaviour).
     private func runToolLoop(
+        registry: any ToolRegistry,
         alias: String,
         initialPlaceholder: Int,
         epoch: Int,
@@ -2967,7 +2976,7 @@ final class ChatViewModel {
         // termination backstop independent of both budgets.
         let maxToolRounds = maxToolExecutions + maxDocumentReads + 2
         var toolRounds = 0
-        let toolExecutor = NativeToolCallExecutor(registry: tools)
+        let toolExecutor = NativeToolCallExecutor(registry: registry)
         var appGroundingSources: [GroundingSource] = []
         var isFinalSynthesisRound = false
         // dogfood-0810 BUG C: one-shot grounding-correction retry. Set when a
@@ -3021,7 +3030,7 @@ final class ChatViewModel {
             // no longer authoritative once secondary models are resident.
             let wireAlias = alias
             let offered = Self.offeredDefinitions(
-                enabled: enabledDefinitions,
+                enabled: registry.definitions.filter { !disabledTools.contains($0.function.name) },
                 hasAttachedDocument: Self.conversationHasAttachedDocument(Array(messages.prefix(currentPlaceholder))),
                 toolExecutionsLeft: toolExecutionsLeft,
                 documentReadsLeft: documentReadsLeft,
@@ -3137,6 +3146,7 @@ final class ChatViewModel {
                     repetitionPenaltyIsImplicitDefault:
                         resolved.repetitionPenaltyIsImplicitDefault,
                     tools: definitions.isEmpty ? nil : definitions,
+                    allowsWebSearch: registry is BuiltinToolRegistry.AgentTurn,
                     enableThinking: resolved.enableThinking,
                     supportsImageInput: wireSupportsImageInput,
                     cachePersist: persistsPrefixCache ? nil : false
@@ -3147,6 +3157,7 @@ final class ChatViewModel {
                     messages: history,
                     maxTokens: isEarlyEmptyRetryRound ? 2048 : 4096,
                     tools: definitions.isEmpty ? nil : definitions,
+                    allowsWebSearch: registry is BuiltinToolRegistry.AgentTurn,
                     enableThinking: false,
                     supportsImageInput: wireSupportsImageInput,
                     cachePersist: persistsPrefixCache ? nil : false
@@ -3955,10 +3966,10 @@ final class ChatViewModel {
     /// cache for the whole conversation. Global/conversation instructions follow
     /// and refine it (a user language preference wins over "By default"). Keep it
     /// short to limit the token cost on small models.
-    nonisolated static let baseAssistantInstruction: String = "You are a helpful general-purpose assistant: you can write, rewrite, summarize, translate, explain, brainstorm and help with code. Tools are optional extras for current or external information; use them only when a request needs it. By default, reply in the user's language.\n你是一个乐于助人的通用助手：可以写作、改写、总结、翻译、解释、头脑风暴，也能帮忙写代码。工具只是获取实时或外部信息的可选补充，仅在请求需要时使用。默认用用户的语言回复。"
+    nonisolated static let baseAssistantInstruction: String = "You are a helpful general-purpose assistant: you can write, rewrite, summarize, translate, explain, brainstorm and help with code. You have no web access. By default, reply in the user's language.\n你是一个乐于助人的通用助手：可以写作、改写、总结、翻译、解释、头脑风暴，也能帮忙写代码。你无法访问互联网。默认用用户的语言回复。"
 
     nonisolated static let toolGuidance: String = """
-You have access to tools that fetch real-time information. When you use one of these tools, follow these rules — they OVERRIDE your training data:
+When answering from attached documents, follow these rules:
 
 1. Your ONLY source of truth for this turn is the tool result text. If a fact is not in the tool result, you DO NOT KNOW IT for the purposes of this answer. Your training data on this topic is OUT OF DATE and MUST NOT be used.
 
@@ -3970,13 +3981,9 @@ You have access to tools that fetch real-time information. When you use one of t
 
 5. When the user's question is ambiguous about which subject the tool result covers, ask a clarifying question before answering.
 
-6. For web results, cite the supporting source inline as a Markdown link using its exact title and URL. Never give a current-events answer without at least one clickable source.
+6. If a tool result is an error, refusal, or user decline, state the reason written in that result. Never replace it with a different explanation, and never claim the tool lacks a capability unless the result itself says so.
 
-7. If the search result only contains homepages or snippets that do not support a concrete answer, call web_search again with a more specific subject/date query. Do not merely offer to search and do not ask permission to use a tool that is already available.
-
-8. If a tool result is an error, refusal, or user decline, state the reason written in that result. Never replace it with a different explanation, and never claim the tool lacks a capability unless the result itself says so.
-
-These rules apply to every tool, not just web search. They bind the answer to THIS message and the tool results fetched for it. A later message that has no tool result of its own is answered normally; the tool results above remain ordinary conversation context for it.
+These rules bind the answer to THIS message and the tool results fetched for it. A later message that has no tool result of its own is answered normally; the tool results above remain ordinary conversation context for it.
 
 Answer in the same language as the user's own message above, even when the tool result is in another language.
 """

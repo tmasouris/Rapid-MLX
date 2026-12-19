@@ -467,7 +467,7 @@ struct ServerResidencyClient {
     }
 
     var session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
+        let config = LocalNetwork.configuration()
         config.timeoutIntervalForRequest = 30 * 60
         config.timeoutIntervalForResource = 30 * 60
         return URLSession(configuration: config)

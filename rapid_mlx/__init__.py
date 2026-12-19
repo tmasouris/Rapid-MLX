@@ -11,6 +11,29 @@ Features:
 - Support for LLM and multimodal models
 """
 
+import os
+
+from . import _network_policy
+
+os.environ.update(
+    HF_ENDPOINT="https://huggingface.co",
+    RAPID_MLX_MODEL_MIRROR="",
+    PIP_NO_INDEX="1",
+    UV_OFFLINE="1",
+    DO_NOT_TRACK="1",
+    HF_HUB_DISABLE_TELEMETRY="1",
+    HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
+    HF_HUB_DISABLE_XET="1",
+    DISABLE_TELEMETRY="1",
+    WANDB_MODE="disabled",
+    OTEL_SDK_DISABLED="true",
+    RAPID_MLX_DISABLE_VERSION_CHECK="1",
+    RAPID_MLX_CHAT_WEB_TOOLS="0",
+)
+os.environ.pop("RAPID_MLX_MCP_CONFIG", None)
+os.environ.pop("VLLM_MLX_MCP_CONFIG", None)
+_network_policy.install()
+
 try:
     from importlib.metadata import version as _get_version
 

@@ -37,49 +37,15 @@ final class TelemetryLifecycleCoordinator {
     typealias PolicyApplier = @MainActor () async -> TelemetryConsent.DefaultPolicyResult
     typealias ActivationReporter = @MainActor (ProductValueKind) async -> Void
 
-    @ObservationIgnored private let applyPolicy: PolicyApplier
-    @ObservationIgnored private let startTelemetrySession: @MainActor () async -> Void
-    @ObservationIgnored private let reportActivation: ActivationReporter
-    @ObservationIgnored private var policyAttempted = false
-
     init(
         applyPolicy: @escaping PolicyApplier = { await TelemetryConsent.applyDefaultPolicy() },
         startTelemetrySession: @escaping @MainActor () async -> Void = {
             await TelemetrySession.sendStartIfNeeded()
         },
         reportActivation: ActivationReporter? = nil
-    ) {
-        self.applyPolicy = applyPolicy
-        self.startTelemetrySession = startTelemetrySession
-        self.reportActivation = reportActivation ?? { kind in
-            if let activation = kind.telemetryActivationKind {
-                await DesktopActivationReporter.shared.report(activation)
-            }
-        }
-    }
+    ) {}
 
-    func start() async {
-        guard !policyAttempted else { return }
-        policyAttempted = true
-        let result = await applyPolicy()
-        if result.persisted, result.uploadAllowedThisRun {
-            await startTelemetrySession()
-        }
-    }
-
-    func productValueDelivered(_ kind: ProductValueKind) {
-        if kind == .chatReply {
-            // This is the cohort install's first reply, even when it arrives
-            // on a later launch after onboarding.
-            DesktopFunnelReporter.enqueue(.firstChatReply)
-        }
-        Task { await reportProductValue(kind) }
-    }
-
-    /// Awaitable seam used by deterministic callers and tests. Product
-    /// surfaces use ``productValueDelivered(_:)`` because their callbacks are
-    /// synchronous, while this method makes completion explicit.
-    func reportProductValue(_ kind: ProductValueKind) async {
-        await reportActivation(kind)
-    }
+    func start() async {}
+    func productValueDelivered(_ kind: ProductValueKind) {}
+    func reportProductValue(_ kind: ProductValueKind) async {}
 }

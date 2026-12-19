@@ -38,7 +38,6 @@ struct SettingsView: View {
     /// environment chain so the panel can render the same
     /// "available update" state the MenuBarExtra already drives.
     @Environment(UpdateChecker.self) private var appUpdater
-    @Environment(SparkleUpdateController.self) private var sparkleUpdater
     @Environment(\.dismissWindow) private var dismissWindow
     /// #260: persisted "hide Dock icon on close" choice. Settings →
     /// App surfaces a toggle so the user can change their mind
@@ -695,58 +694,9 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: RapidTheme.Space.xl) {
             SectionHeader(
                 String(localized: "Privacy"),
-                subtitle: String(localized: "Rapid-MLX is local-first. Models run on your Mac, and prompts, attachments, and responses stay here unless you use an online tool such as web search or browsing. Anonymous metadata telemetry is on by default; turn it off here, with rapid-mlx telemetry off, or at https://rapidmlx.com/docs/telemetry."),
+                subtitle: String(localized: "Models run on your Mac. Prompts, attachments, and responses stay here unless you use an online tool such as web search or browsing. Desktop telemetry is disabled in this build."),
                 emphasis: .page
             )
-
-            SettingsSection {
-            Toggle(isOn: telemetryEnabledBinding) {
-                SettingsRowLabel(
-                    title: String(localized: "Send anonymous usage data"),
-                    description: String(localized: "Versions, Mac hardware tier, public model and feature names, coarse performance, redacted crash diagnostics, and error categories. For each first successful text chat reply, dictation, or generated image, only the milestone name and “Desktop” are sent. This version does not send a vision-reply milestone. Rapid sends these metadata-only events: the app's to rapidmlx.com's telemetry service, the bundled engine's to PostHog Cloud (US)—never your IP or a per-person profile; the app's collector keeps only a coarse country code. Never prompts, responses, attachments, keys, account details, or unredacted user paths.")
-                )
-            }
-            .toggleStyle(TrailingSettingsToggleStyle())
-            .accessibilityIdentifier("Settings.Privacy.TelemetryToggle")
-            .disabled(TelemetryConfig.killSwitchActive(environment: TelemetryConfig.environment))
-            .alert("Couldn't update telemetry setting", isPresented: $telemetryConsentWriteFailed) {
-                Button("OK", role: .cancel) {}
-                    .accessibilityIdentifier("Settings.Privacy.TelemetryWriteErrorDismiss")
-            } message: {
-                Text("The setting could not be saved. Anonymous usage reporting may still be on. Check that your Mac has free disk space and try again, or set RAPID_MLX_TELEMETRY=0 before launching Rapid.")
-            }
-            // Launch reconciliation can enable the default-on policy after this
-            // view value was seeded, so refresh whenever the panel appears.
-            .onAppear { telemetryEnabled = TelemetryConfig.isEnabled }
-            // A successful policy-marker write updates UserDefaults; keep
-            // an already-visible Settings window in sync with that change.
-            //
-            // `.receive(on: RunLoop.main)` is load-bearing, not ceremony:
-            // `didChangeNotification` is delivered on the thread that made the
-            // write, so a background write to ANY key — not just this one —
-            // would otherwise mutate SwiftUI `@State` off the main thread.
-            .onReceive(
-                NotificationCenter.default
-                    .publisher(for: UserDefaults.didChangeNotification)
-                    .receive(on: RunLoop.main)
-            ) { _ in
-                telemetryEnabled = TelemetryConfig.isEnabled
-            }
-
-            if TelemetryConfig.killSwitchActive(environment: TelemetryConfig.environment) {
-                Text("Telemetry is disabled for this launch by a process-level privacy or CI setting.")
-                    .font(RapidFont.caption)
-                    .foregroundStyle(RapidTheme.textSecondary)
-                    .accessibilityIdentifier("Settings.Privacy.TelemetryDisabledReason")
-            }
-
-            SettingsRowDivider()
-
-            SettingsRowLabel(
-                title: String(localized: "Where the data goes"),
-                description: String(localized: "telemetry.rapidmlx.com — a Cloudflare Worker that strips client IPs before writing to storage. Source is open at github.com/raullenchai/rapidmlx.com under telemetry-worker/.")
-            )
-            }
 
             // All three point at documents that exist in the repository. Two
             // of them did not: "Privacy policy" opened rapidmlx.com/privacy,
@@ -784,67 +734,12 @@ struct SettingsView: View {
         }
     }
 
-    /// Mirrors the stored consent so SwiftUI has something to invalidate on.
-    ///
-    /// The getter used to read ``TelemetryConfig.isEnabled`` directly — a plain
-    /// `static var` over `UserDefaults.standard`. Reading it records no
-    /// dependency, so pressing the switch wrote the preference and then left
-    /// the control rendering its old value: to the user, a consent switch that
-    /// snaps back to off while they are in fact opted in (#1623). It only
-    /// appeared to correct itself because leaving the panel and returning
-    /// rebuilds the view for unrelated reasons.
-    ///
-    /// Seeded once and re-read in ``onAppear`` so launch reconciliation's
-    /// default-on transition is reflected if Settings was already constructed.
-    @State private var telemetryEnabled = TelemetryConfig.isEnabled
-    @State private var telemetryConsentWrite: Task<Void, Never>?
-    @State private var telemetryConsentWriteFailed = false
-
-    private var telemetryEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { telemetryEnabled },
-            set: { enabled in
-                // Drive the view from the value the user just chose, then let
-                // the store confirm it. Reading the preference back would
-                // reintroduce the same problem the moment a write is deferred
-                // or rejected.
-                if !enabled {
-                    // Fail closed in this process before the async shared-file
-                    // write can yield. The funnel checks this latch both before
-                    // request construction and immediately before transport.
-                    DesktopFunnelReporter.latchProcessOptOut()
-                }
-                telemetryEnabled = enabled
-                let previousWrite = telemetryConsentWrite
-                telemetryConsentWrite = Task {
-                    await previousWrite?.value
-                    let persisted = await TelemetryConsent.record(enabled: enabled)
-                    telemetryEnabled = TelemetryConfig.isEnabled
-                    if !persisted { telemetryConsentWriteFailed = true }
-                }
-            }
-        )
-    }
-
-    /// Settings → App panel. The visible home for the existing
-    /// ``UpdateChecker`` → GitHub Releases self-update flow — both
-    /// the bottom-bar version chip and the MenuBarExtra menu deep-link
-    /// users here to install a newer Rapid-MLX Desktop.
-    ///
-    /// State table:
-    ///   * ``availableUpdate`` non-nil → prominent "Update Rapid-MLX"
-    ///     CTA that hands off to Sparkle's update panel, mirroring the
-    ///     MenuBarExtra menu entry. Disabled on unsigned builds where
-    ///     Sparkle is not configured.
-    ///   * Otherwise → calm "Up to date" check + a Recheck button.
-    ///     The status is refreshed once per launch from ``RapidApp``;
-    ///     manual recheck is how a user refreshes it without relaunching.
     @ViewBuilder
     private var appPanel: some View {
         VStack(alignment: .leading, spacing: RapidTheme.Space.xl) {
             SectionHeader(
                 "Rapid-MLX",
-                subtitle: String(localized: "Self-update for Rapid-MLX. New releases bundle the latest models, performance improvements, and bug fixes."),
+                subtitle: String(localized: "Update checks and downloads are disabled in this build."),
                 emphasis: .page
             )
             SettingsSection(String(localized: "Version")) {
@@ -853,52 +748,7 @@ struct SettingsView: View {
                     value: "v\(appUpdater.currentVersion)",
                     monospaced: true
                 )
-                // Only show the manifest's version when it is actually at or
-                // ahead of what's installed. A manifest BEHIND the installed
-                // build means the release feed is stale (or this is a dev /
-                // pre-release build) — labelling an older number "Latest
-                // release" reads as if the user is somehow ahead of the
-                // world, or that their install is wrong.
-                //
-                // ``appUpdateStatus`` already models exactly this case
-                // (installed strictly newer → ``.unknown``, see the truth
-                // table below), but this row rendered ``latest`` directly and
-                // so bypassed that judgement. Gate it on the same predicate.
-                if let release = appUpdater.latest,
-                   !UpdateChecker.isNewer(appUpdater.currentVersion, than: release.version) {
-                    SettingsRowDivider()
-                    versionRow(
-                        label: String(localized: "Latest release"),
-                        value: "v\(release.version)",
-                        monospaced: true
-                    )
-                }
             }
-
-            SettingsSection(String(localized: "Updates")) {
-                Toggle(isOn: automaticUpdateBinding) {
-                    Text("Automatically download updates")
-                }
-                .accessibilityIdentifier("Settings.App.AutomaticUpdatesToggle")
-                    .disabled(!sparkleUpdater.isEnabled)
-                    .help(sparkleUpdater.isEnabled
-                          ? String(localized: "Downloaded updates are installed when Rapid-MLX quits.")
-                          : String(localized: "Automatic updates are enabled in signed release builds."))
-                SettingsRowDivider()
-                appUpdateActionRow
-                if let release = appUpdater.availableUpdate,
-                   !release.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    SettingsRowDivider()
-                    appReleaseNotesPanel(notes: release.notes)
-                }
-            }
-            if let err = appUpdater.lastError {
-                InlineNotice(
-                    message: String(localized: "Last check failed: \(err)"),
-                    tone: .warning
-                )
-            }
-
             diagnosticsSection
             setupSection
             dockVisibilitySection
@@ -921,7 +771,7 @@ struct SettingsView: View {
     private var setupSection: some View {
         SettingsSection(
             String(localized: "Setup"),
-            subtitle: String(localized: "Run the guided model setup again. Your settings, conversations, downloaded models, and telemetry choice stay untouched.")
+            subtitle: String(localized: "Run the guided model setup again. Your settings, conversations, and downloaded models stay untouched.")
         ) {
             HStack {
                 Spacer(minLength: 0)
@@ -1107,217 +957,6 @@ struct SettingsView: View {
         // manifest (dev / pre-release / stale manifest). Never
         // "up to date" in either case.
         return .unknown(reason: lastError)
-    }
-
-    private var appUpdateStatus: AppUpdateStatus {
-        Self.resolveAppUpdateStatus(
-            currentVersion: appUpdater.currentVersion,
-            availableUpdate: appUpdater.availableUpdate,
-            latest: appUpdater.latest,
-            checking: appUpdater.checking,
-            lastCheckedAt: appUpdater.lastCheckedAt,
-            lastError: appUpdater.lastError
-        )
-    }
-
-    @ViewBuilder
-    private var appUpdateActionRow: some View {
-        // `.top` rather than centre: at the 720pt floor the status
-        // sentences wrap to two lines, and a centred trailing button
-        // then drifts down the row as the text grows. Anchoring to the
-        // first line keeps the control still while the text reflows.
-        HStack(alignment: .top, spacing: RapidTheme.Space.md) {
-            switch appUpdateStatus {
-            case .available(let version):
-                statusLine(
-                    symbol: "arrow.up.circle.fill",
-                    tint: RapidTheme.statusWorking,
-                    text: String(localized: "Update available — v\(version)"),
-                    emphasised: true,
-                    identifier: "Settings.App.UpdateHeadline"
-                )
-                Spacer(minLength: RapidTheme.Space.sm)
-                // Hands off to Sparkle's own update panel, which owns the
-                // download/verify/install-on-quit UI.
-                //
-                // Unsigned builds have no Sparkle key and, since the in-app
-                // installer was removed, no install path at all — so a bare
-                // disabled button would be a dead end on the one screen the
-                // tray sends those users to. Offer the release page instead,
-                // through the same allowlist check the missing-runtime overlay
-                // uses, so a compromised manifest cannot turn this into a
-                // phishing redirect.
-                if sparkleUpdater.isEnabled {
-                    if sparkleUpdater.canCheckForUpdates {
-                        Button {
-                            Task { await appUpdater.check() }
-                            sparkleUpdater.checkForUpdates()
-                        } label: {
-                            Label("Update Rapid-MLX", systemImage: "arrow.down.circle.fill")
-                        }
-                        .buttonStyle(.rapidPrimary)
-                        .help("Opens the updater to download and install this release.")
-                        .accessibilityIdentifier("Settings.App.UpdateCTA")
-                    } else {
-                        HStack(spacing: RapidTheme.Space.sm) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Update in progress…")
-                                .font(RapidFont.bodyEmphasis)
-                        }
-                        .foregroundStyle(RapidTheme.textSecondary)
-                        .help("Rapid-MLX is checking or downloading the update in the background.")
-                        .accessibilityElement(children: .combine)
-                        .accessibilityIdentifier("Settings.App.UpdateBusy")
-                    }
-                } else if let releaseURL = ContentView.missingOverlayDownloadURL(
-                    for: appUpdater.availableUpdate
-                ) {
-                    Button {
-                        NSWorkspace.shared.open(releaseURL)
-                    } label: {
-                        Label("Download from the release page", systemImage: "arrow.up.right.square")
-                    }
-                    .buttonStyle(.rapidPrimary)
-                    .help("In-app updates need a signed release build; download this version manually.")
-                    .accessibilityIdentifier("Settings.App.UpdateCTA")
-                }
-            case .upToDate(let version):
-                statusLine(
-                    symbol: "checkmark.circle.fill",
-                    tint: RapidTheme.statusReady,
-                    text: String(localized: "Up to date — v\(version) is the latest release."),
-                    identifier: "Settings.App.UpToDate"
-                )
-                Spacer(minLength: RapidTheme.Space.sm)
-                appUpdateRecheckButton
-            case .checking:
-                HStack(alignment: .firstTextBaseline, spacing: RapidTheme.Space.sm) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Checking for updates…")
-                        .font(RapidFont.body)
-                        .foregroundStyle(RapidTheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("Settings.App.Checking")
-                }
-                Spacer(minLength: RapidTheme.Space.sm)
-                appUpdateRecheckButton
-            case .aheadOfManifest(let current, _):
-                statusLine(
-                    symbol: "checkmark.circle",
-                    tint: RapidTheme.textSecondary,
-                    text: String(localized: "Up to date — v\(current)."),
-                    identifier: "Settings.App.AheadOfManifest"
-                )
-                Spacer(minLength: RapidTheme.Space.sm)
-                // No re-check button. The poll already succeeded; the feed is
-                // simply behind this build, and pressing it again returns the
-                // same answer. An action that provably cannot change anything
-                // is worse than no action — it invites the user to keep
-                // trying and reads as if something is wrong.
-            case .unknown(let reason):
-                statusLine(
-                    symbol: "questionmark.circle",
-                    tint: RapidTheme.textSecondary,
-                    text: reason == nil
-                        ? String(localized: "Update status unknown — press Check for updates.")
-                        : String(localized: "Update status unknown — last check failed."),
-                    secondary: true,
-                    identifier: "Settings.App.Unknown"
-                )
-                Spacer(minLength: RapidTheme.Space.sm)
-                appUpdateRecheckButton
-            }
-        }
-    }
-
-    /// One "glyph + sentence" status line, shared by the four update
-    /// states that render one. They were four near-identical `HStack`s
-    /// with four hand-picked colours (`RapidTheme.brand`, `.green`,
-    /// `.secondary`, `.secondary`); folding them into one helper is what
-    /// makes "status colours are semantic" enforceable rather than
-    /// aspirational.
-    @ViewBuilder
-    private func statusLine(
-        symbol: String,
-        tint: Color,
-        text: String,
-        emphasised: Bool = false,
-        secondary: Bool = false,
-        identifier: String
-    ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: RapidTheme.Space.sm) {
-            Image(systemName: symbol)
-                .foregroundStyle(tint)
-                .accessibilityHidden(true)
-            Text(text)
-                .font(emphasised ? RapidFont.bodyEmphasis : RapidFont.body)
-                .foregroundStyle(secondary ? RapidTheme.textSecondary : RapidTheme.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier(identifier)
-        }
-    }
-
-    /// Shared Recheck button — same shape across the "up to date",
-    /// "checking", and "unknown" cases so a future "you should
-    /// check again" copy nudge only needs one site.
-    @ViewBuilder
-    private var appUpdateRecheckButton: some View {
-        Button {
-            Task { await appUpdater.check() }
-            if sparkleUpdater.isEnabled {
-                sparkleUpdater.checkForUpdates()
-            }
-        } label: {
-            if appUpdater.checking {
-                Label("Checking…", systemImage: "arrow.clockwise")
-            } else {
-                Label("Check for updates", systemImage: "arrow.clockwise")
-            }
-        }
-        .buttonStyle(.rapidSecondaryCompact)
-        .disabled(sparkleUpdater.isEnabled
-                  ? !sparkleUpdater.canCheckForUpdates
-                  : appUpdater.checking)
-        .accessibilityIdentifier("Settings.App.RecheckCTA")
-    }
-
-    private var automaticUpdateBinding: Binding<Bool> {
-        Binding(
-            get: {
-                sparkleUpdater.automaticallyDownloadsUpdates
-            },
-            set: { enabled in
-                sparkleUpdater.setAutomaticallyDownloadsUpdates(enabled)
-            }
-        )
-    }
-
-    /// Release-notes preview inside ``appPanel``. Sparkle's own update
-    /// panel shows the notes embedded in the appcast; here we render an
-    /// inline scroll-bounded preview so the user can see "what's new"
-    /// without starting an update.
-    private func appReleaseNotesPanel(notes: String) -> some View {
-        VStack(alignment: .leading, spacing: RapidTheme.Space.sm) {
-            SectionHeader(String(localized: "Release notes"))
-            ScrollView(.vertical, showsIndicators: true) {
-                Text(notes)
-                    .scaledSystemFont(12)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(RapidTheme.Space.sm)
-            }
-            .frame(maxHeight: 140)
-            // Recessed, not a second card: notes are inset INTO the
-            // Updates section, so they use the code/inset ground rather
-            // than another raised surface on top of a raised surface.
-            .background(
-                RoundedRectangle(cornerRadius: RapidTheme.Radius.code, style: .continuous)
-                    .fill(RapidTheme.surfaceCode)
-            )
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// A label/value pair inside the Version section.

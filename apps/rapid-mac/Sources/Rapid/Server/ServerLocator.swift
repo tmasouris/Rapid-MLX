@@ -63,20 +63,6 @@ enum ServerLocator {
         applicationSupportURL: URL?,
         authenticateBundle: (URL) -> Bool = DesktopRuntimeTrust.authenticate
     ) -> Resolution? {
-        // 1. ``RAPID_BIN`` — test/dev override. GUI golden flows
-        // use this to swap in ``scripts/fake-rapid-mlx.sh`` so the
-        // lifecycle tests run without model inference. Power users can
-        // point this at their own dev checkout of rapid-mlx.
-        if let override = environment["RAPID_BIN"],
-           !override.isEmpty,
-           let resolved = executableURL(path: override, allowRelative: true) {
-            return Resolution(
-                binary: resolved,
-                source: .rapidBin,
-                version: sidecarVersion(forBinary: resolved)
-            )
-        }
-
         // Only the bundled engine is app-managed. A writable VERSION file
         // must never allow a legacy runtime-override to replace this payload.
         guard let bundled = bundleResourceURL?

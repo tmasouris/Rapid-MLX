@@ -675,7 +675,7 @@ struct VideoClient: VideoClientProtocol, @unchecked Sendable {
     static let requestTimeout: TimeInterval = 60
 
     static let sharedSession: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
+        let configuration = LocalNetwork.configuration()
         configuration.timeoutIntervalForRequest = requestTimeout
         configuration.timeoutIntervalForResource = 30 * 60
         return URLSession(configuration: configuration)

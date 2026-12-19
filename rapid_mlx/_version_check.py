@@ -1,131 +1,31 @@
-# SPDX-License-Identifier: Apache-2.0
-"""Background check for newer ``rapid-mlx`` releases on GitHub.
-
-Surfaces a one-line warning at the top of ``rapid-mlx models``,
-``rapid-mlx serve`` and ``rapid-mlx chat`` whenever the installed
-version is behind the latest GitHub release — ANY newer release,
-regardless of how far behind (patch, minor, or major). There is no
-version-distance threshold: the whole point is that stragglers stuck on
-an old line (the version fragmentation we care about) actually see the
-nudge on every command, not only the ones a patch or two behind inside
-the same minor. Designed to fail completely silently on network / parse
-/ sandbox errors — staleness warnings should never break the CLI.
-
-Cache: ``~/.cache/rapid-mlx/version_check.json`` with 24h TTL. Network
-fetch is opt-out via ``RAPID_MLX_DISABLE_VERSION_CHECK=1`` or ``CI=1``.
-Interactive commands require a TTY; ``serve`` also writes the passive
-notice to non-interactive startup logs so launchd/daemon operators are
-not left on an old release with no signal.
-
-Behaviour matrix:
-
-  installed = 0.6.15, latest = 0.6.16 (1 patch behind)
-    → warns, suggests ``rapid-mlx upgrade``
-
-  installed = 0.10.8, latest = 0.12.10 (behind by minors)
-    → warns (cross-minor stragglers are exactly who we want to reach)
-
-  installed = 0.9.9, latest = 1.0.0 (behind by a major)
-    → warns
-
-  installed = 0.6.16, latest = 0.6.16 (current)
-    → silent
-
-  installed = 0.7.0, latest = 0.6.16 (dev ahead)
-    → silent (don't nag developers running their own builds)
-
-  latest requires a newer Python
-    → explain how to move the install to a supported interpreter
-
-  Homebrew formula has not advanced
-    → silent until Homebrew offers a newer version
-
-  no network / cache miss / GitHub 5xx
-    → silent (fail-closed)
-"""
+"""Local installation helpers. Remote version checks are disabled."""
 
 from __future__ import annotations
 
-import http.client
-import json
 import os
 import re
 import sys
 import sysconfig
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from importlib.metadata import PackageNotFoundError, distribution
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 
-from rapid_mlx._env import is_falsey
-
-# The update check routes through the landing worker rather than hitting
-# api.github.com directly. The worker at ``rapidmlx.com/api/cli-update``
-# is a passthrough that returns the SAME GitHub ``releases/latest`` JSON,
-# so parsing is unchanged; the indirection just lets the server count
-# active CLI polls (mirrors what the desktop app now does).
-#
-# What goes on the wire, precisely: the installed version, URL-encoded as
-# the ``v`` query param (so counts bucket by version), PLUS the transport
-# metadata every HTTP request unavoidably carries — the client IP and a
-# User-Agent. We pin a fixed, non-identifying ``USER_AGENT`` below so the
-# UA leaks nothing (urllib would otherwise default to
-# ``Python-urllib/<x.y.z>``, exposing the interpreter patch version). This
-# is the SAME network exposure the previous direct ``api.github.com`` call
-# already had — the only change is the recipient is now our own endpoint.
-# Never sent: client id, os/arch, flag values, prompt or generated content.
-CLI_UPDATE_ENDPOINT = "https://rapidmlx.com/api/cli-update"
-GITHUB_RELEASES_ENDPOINT = (
-    "https://api.github.com/repos/raullenchai/Rapid-MLX/releases?per_page=100"
-)
-# Fixed, non-identifying User-Agent so the poll carries no data beyond the
-# ``v`` param + unavoidable IP. Overrides urllib's ``Python-urllib/x.y.z``.
 USER_AGENT = "rapid-mlx-cli"
 CACHE_TTL_SECONDS = 24 * 3600  # 24h
-NETWORK_TIMEOUT_SECONDS = 2  # tight — staleness check is best-effort
-_REMOTE_ENGINE_TAG_RE = re.compile(r"^v(\d{1,6})\.(\d{1,6})\.(\d{1,6})$")
-_CACHED_VERSION_RE = re.compile(r"^\d{1,6}\.\d{1,6}\.\d{1,6}$")
 _VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 # ``X.Y.Z.devN`` (and other dotted-suffix builds like ``.postN``) keep the
 # old ``major.minor.patch``-only behavior: they parse to the base tuple so
 # dev builds compare exactly as before. Attached ``rc`` is handled below.
 _DOTTED_SUFFIX_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)\.\S+$")
 _RC_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)rc(\d+)$")
-_prompt_floor_announced: str | None = None
-
-
-def _cache_path() -> Path:
-    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(base) / "rapid-mlx" / "version_check.json"
 
 
 def _explicitly_disabled() -> bool:
-    """Return whether every version check is explicitly disabled.
-
-    These opt-outs also apply to the non-interactive ``serve`` log notice.
-    """
-    # Any value other than an explicit "off" spelling keeps opting out, as it
-    # always has; only ``=0`` / ``=false`` / ... no longer disable the check.
-    raw = os.environ.get("RAPID_MLX_DISABLE_VERSION_CHECK", "").strip()
-    if raw and not is_falsey(raw):
-        return True
-    if os.environ.get("CI"):
-        return True
-    return False
+    return True
 
 
 def _disabled() -> bool:
-    """Return whether the normal interactive warning should be skipped."""
-    if _explicitly_disabled():
-        return True
-    try:
-        # ``stderr.isatty()`` matches where we'd print the warning.
-        return not sys.stderr.isatty()
-    except Exception:  # noqa: BLE001 — stderr might be replaced
-        return True
+    return True
 
 
 def _parse_version(
@@ -168,207 +68,6 @@ def _parse_version(
     return None
 
 
-def _read_cache() -> dict | None:
-    p = _cache_path()
-    try:
-        if not p.exists():
-            return None
-        if time.time() - p.stat().st_mtime > CACHE_TTL_SECONDS:
-            return None
-        with p.open("r") as f:
-            data = json.load(f)
-        if (
-            isinstance(data, dict)
-            and isinstance(data.get("latest"), str)
-            and _CACHED_VERSION_RE.fullmatch(data["latest"])
-        ):
-            spec = data.get("requires_python")
-            if not isinstance(spec, str) or not spec or len(spec) > 200:
-                data.pop("requires_python", None)
-            brew = data.get("brew_stable")
-            if not isinstance(brew, str) or not _CACHED_VERSION_RE.fullmatch(brew):
-                data.pop("brew_stable", None)
-            if not isinstance(data.get("requires_python_checked"), bool):
-                data.pop("requires_python_checked", None)
-            failed_at = data.get("requires_python_failed_at")
-            if not isinstance(failed_at, int) or isinstance(failed_at, bool):
-                data.pop("requires_python_failed_at", None)
-            return data
-        return None
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
-def _write_cache(
-    latest: str,
-    requires_python: str | None = None,
-    brew_stable: str | None = None,
-    ts: int | float | None = None,
-    requires_python_checked: bool = True,
-    requires_python_failed_at: int | None = None,
-) -> None:
-    p = _cache_path()
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        mtime = p.stat().st_mtime if ts is not None and p.exists() else None
-        with p.open("w") as f:
-            data = {
-                "latest": latest,
-                "ts": int(time.time()) if ts is None else ts,
-            }
-            if requires_python_checked:
-                data["requires_python_checked"] = True
-            if requires_python is not None:
-                data["requires_python"] = requires_python
-            if requires_python_failed_at is not None:
-                data["requires_python_failed_at"] = requires_python_failed_at
-            if brew_stable is not None:
-                data["brew_stable"] = brew_stable
-            json.dump(data, f)
-        if mtime is not None:
-            os.utime(p, (mtime, mtime))
-    except OSError:
-        # Cache write failure is non-fatal — we'll just refetch next time.
-        pass
-
-
-def _fetch_latest() -> str | None:
-    """Fetch the latest release tag via the landing worker.
-
-    Routes through ``rapidmlx.com/api/cli-update`` instead of
-    api.github.com directly so the poll is countable server-side. The
-    worker passes the GitHub ``releases/latest`` JSON straight through,
-    so the parse (``tag_name``) is identical to the old direct fetch.
-
-    Privacy: the only application data sent is the installed version,
-    URL-encoded as the ``v`` query param (empty string when running from
-    an uninstalled source tree). Like any HTTP request it also exposes the
-    client IP and a User-Agent — we pin the fixed, non-identifying
-    ``USER_AGENT`` so nothing beyond the version + unavoidable transport
-    metadata leaves the machine (no client id, no os/arch, no interpreter
-    version, no headers that identify the host). Same network exposure as
-    the prior direct GitHub call; only the recipient changed. Fail-open:
-    any network / parse / sandbox error returns None silently, exactly as
-    before.
-    """
-    try:
-        installed = _installed_version() or ""
-        query = urllib.parse.urlencode({"v": installed})
-        url = f"{CLI_UPDATE_ENDPOINT}?{query}"
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "User-Agent": USER_AGENT,
-            },
-        )
-        with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT_SECONDS) as resp:
-            data = json.loads(resp.read())
-        tag = data.get("tag_name") if isinstance(data, dict) else None
-        if isinstance(tag, str) and _REMOTE_ENGINE_TAG_RE.fullmatch(tag):
-            return tag.lstrip("v")
-
-        # GitHub's "latest release" can be a desktop release tagged
-        # ``rapid-mac-vX.Y.Z``. That is a different product/version stream,
-        # so fall back to the repository tag inventory and select only exact
-        # engine tags. This path is exceptional; normal polls remain countable
-        # through the landing worker above.
-        page = 1
-        versions: list[tuple[int, int, int]] = []
-        while True:
-            separator = "&" if "?" in GITHUB_RELEASES_ENDPOINT else "?"
-            fallback = urllib.request.Request(
-                f"{GITHUB_RELEASES_ENDPOINT}{separator}page={page}",
-                headers={
-                    "Accept": "application/vnd.github+json",
-                    "User-Agent": USER_AGENT,
-                },
-            )
-            with urllib.request.urlopen(
-                fallback, timeout=NETWORK_TIMEOUT_SECONDS
-            ) as fallback_resp:
-                releases = json.loads(fallback_resp.read())
-            if not isinstance(releases, list):
-                return None
-            # GitHub returns releases newest-first. The first exact engine tag
-            # is therefore authoritative; desktop releases are simply skipped.
-            for item in releases:
-                candidate = item.get("tag_name") if isinstance(item, dict) else None
-                match = (
-                    _REMOTE_ENGINE_TAG_RE.fullmatch(candidate)
-                    if isinstance(candidate, str)
-                    else None
-                )
-                if match:
-                    versions.append((int(match[1]), int(match[2]), int(match[3])))
-            if len(releases) < 100:
-                return ".".join(map(str, max(versions))) if versions else None
-            page += 1
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        json.JSONDecodeError,
-        OSError,
-        # http.client.HTTPException covers mid-body transport failures such
-        # as IncompleteRead (truncated chunked responses), which are NOT
-        # OSError subclasses — without it a flaky connection crashes the CLI
-        # instead of failing open (seen live: rapid-mlx upgrade --dry-run).
-        http.client.HTTPException,
-    ):
-        return None
-
-
-_REQUIRES_PYTHON_FAILED = object()
-
-
-def _fetch_requires_python(version: str) -> str | None | object:
-    if not _CACHED_VERSION_RE.fullmatch(version):
-        return _REQUIRES_PYTHON_FAILED
-    try:
-        req = urllib.request.Request(
-            f"https://pypi.org/pypi/rapid-mlx/{version}/json",
-            headers={"User-Agent": USER_AGENT},
-        )
-        with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT_SECONDS) as resp:
-            data = json.loads(resp.read())
-        info = data.get("info") if isinstance(data, dict) else None
-        spec = info.get("requires_python") if isinstance(info, dict) else None
-        return spec if isinstance(spec, str) and spec and len(spec) <= 200 else None
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        json.JSONDecodeError,
-        OSError,
-        http.client.HTTPException,
-    ):
-        return _REQUIRES_PYTHON_FAILED
-
-
-def _fetch_brew_formula_version() -> str | None:
-    try:
-        req = urllib.request.Request(
-            "https://formulae.brew.sh/api/formula/rapid-mlx.json",
-            headers={"User-Agent": USER_AGENT},
-        )
-        with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT_SECONDS) as resp:
-            data = json.loads(resp.read())
-        versions = data.get("versions") if isinstance(data, dict) else None
-        stable = versions.get("stable") if isinstance(versions, dict) else None
-        return (
-            stable
-            if isinstance(stable, str) and _CACHED_VERSION_RE.fullmatch(stable)
-            else None
-        )
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        json.JSONDecodeError,
-        OSError,
-        http.client.HTTPException,
-    ):
-        return None
-
-
 def _python_supports(
     requires_python: str | None, version_info=sys.version_info
 ) -> bool:
@@ -403,62 +102,7 @@ class ReleaseInfo:
 def get_release_info(
     force_refresh: bool = False, *, need_brew: bool = False
 ) -> ReleaseInfo | None:
-    cached = None if force_refresh else _read_cache()
-    if cached is not None:
-        latest = cached["latest"]
-        spec = cached.get("requires_python")
-        brew = cached.get("brew_stable")
-        checked = cached.get("requires_python_checked", False)
-        failed_at = cached.get("requires_python_failed_at")
-        rewrite = False
-        if (
-            spec is None
-            and not checked
-            and (failed_at is None or time.time() - failed_at >= 3600)
-        ):
-            result = _fetch_requires_python(latest)
-            if result is not _REQUIRES_PYTHON_FAILED:
-                spec = result
-                checked = True
-                failed_at = None
-            else:
-                failed_at = int(time.time())
-            rewrite = True
-        if need_brew and brew is None:
-            brew = _fetch_brew_formula_version()
-            if brew is not None:
-                rewrite = True
-        if rewrite:
-            ts = cached.get("ts")
-            if not isinstance(ts, (int, float)) or isinstance(ts, bool):
-                try:
-                    ts = _cache_path().stat().st_mtime
-                except OSError:
-                    return ReleaseInfo(latest, spec, brew)
-            _write_cache(
-                latest,
-                spec,
-                brew,
-                ts=ts,
-                requires_python_checked=checked,
-                requires_python_failed_at=failed_at,
-            )
-        return ReleaseInfo(latest, spec, brew)
-    latest = _fetch_latest()
-    if latest is None:
-        return None
-    result = _fetch_requires_python(latest)
-    checked = result is not _REQUIRES_PYTHON_FAILED
-    spec = result if isinstance(result, str) else None
-    brew = _fetch_brew_formula_version() if need_brew else None
-    _write_cache(
-        latest,
-        spec,
-        brew,
-        requires_python_checked=checked,
-        requires_python_failed_at=None if checked else int(time.time()),
-    )
-    return ReleaseInfo(latest, spec, brew)
+    return None
 
 
 def _installed_version() -> str | None:
@@ -470,62 +114,11 @@ def _installed_version() -> str | None:
 
 def get_latest_version(force_refresh: bool = False) -> str | None:
     """Return the latest GitHub release version, or None."""
-    release = get_release_info(force_refresh)
-    return release.latest if release else None
+    return None
 
 
 def staleness_warning(*, allow_non_tty: bool = False) -> str | None:
-    """Return a one-line warning string if the installed version is behind
-    the latest release by ANY amount (patch, minor, or major). Returns
-    None when no warning is warranted (current/ahead, or check disabled).
-    """
-    versions = _staleness_warning_versions(allow_non_tty=allow_non_tty)
-    return _format_available_warning(*versions) if versions else None
-
-
-def _staleness_warning_versions(*, allow_non_tty: bool) -> tuple[str, str] | None:
-    disabled = _explicitly_disabled() if allow_non_tty else _disabled()
-    if disabled:
-        return None
-    installed_str = _installed_version()
-    if not installed_str:
-        return None
-    installed = _parse_version(installed_str)
-    if installed is None:
-        return None  # dev build / unparseable
-
-    latest_str = get_latest_version()
-    if not latest_str:
-        return None  # offline / GitHub down — be silent
-    latest = _parse_version(latest_str)
-    if latest is None:
-        return None
-
-    # Warn on ANY newer release — no version-distance gate. One patch, a
-    # whole minor, or a major behind all get the banner: cross-line
-    # stragglers (e.g. 0.10.x while 0.12.x ships) are precisely who we
-    # want to reach, and they'd never see a same-minor-only warning.
-    # This is a passive one-liner (it only *suggests* ``rapid-mlx
-    # upgrade``), so unlike the interactive ``prompt_upgrade_if_available``
-    # — which auto-runs an upgrade and therefore conservatively skips
-    # dev / pre-release builds — it can safely fire for anyone behind.
-    # Developers on builds AHEAD of latest still stay silent via the
-    # comparison below.
-    if latest <= installed:
-        return None
-
-    try:
-        info = detect_install_method()
-        release = get_release_info(need_brew=info.method == "brew")
-        if release and release.latest == latest_str:
-            block = _upgrade_block(installed_str, release, info)
-            if block == "brew_lag":
-                return None
-            if info.method == "brew" and release.brew_stable:
-                latest_str = release.brew_stable
-    except Exception:  # noqa: BLE001 — version notices fail open
-        pass
-    return installed_str, latest_str
+    return None
 
 
 def format_staleness_warning(installed: str, latest: str) -> str:
@@ -537,155 +130,11 @@ def format_staleness_warning(installed: str, latest: str) -> str:
 
 
 def print_staleness_warning_if_any(*, allow_non_tty: bool = False) -> str | None:
-    """Best-effort: print to stderr and return the announced version, else None.
-
-    Always silent on errors.
-
-    ``allow_non_tty`` is reserved for ``serve`` startup logs. It keeps the
-    explicit environment/CI opt-outs but does not require stderr to be a TTY.
-    """
-    try:
-        versions = _staleness_warning_versions(allow_non_tty=allow_non_tty)
-        if versions:
-            if versions[1] == _prompt_floor_announced:
-                return versions[1]
-            print(_format_available_warning(*versions), file=sys.stderr)
-            return versions[1]
-    except Exception:  # noqa: BLE001 — never break the CLI
-        pass
     return None
 
 
 def prompt_upgrade_if_available() -> bool:
-    """Interactive Y/n prompt when a newer release is on GitHub.
-
-    Designed for the top of long-lived entry points (``rapid-mlx serve``):
-    if the network has a newer release than what's installed, ask once
-    before booting the model. On accept, dispatch the right upgrade
-    command (brew/pip/install.sh — same dispatcher as ``rapid-mlx
-    upgrade``) and return ``True`` so the caller can exit. Returns
-    ``False`` when no prompt was shown (disabled, non-TTY, already
-    current, dev build, network down) or the user declined.
-
-    Distinct from ``staleness_warning()`` in two ways: (1) prompts on ANY
-    newer release, not only ≥2-patch lag, because if we're going to
-    interrupt a long-running boot we may as well save the user the
-    re-launch; (2) crosses minor-version boundaries, because an
-    interactive opt-in is safer than the silent banner's automatic
-    cross-minor restraint.
-    """
-    global _prompt_floor_announced
-    try:
-        if _disabled():
-            return False
-        # Need stdin for the prompt too — _disabled checks stderr only.
-        if not sys.stdin.isatty():
-            return False
-
-        installed_str = _installed_version()
-        if not installed_str:
-            return False
-        # Skip pre-release / dev / local-version builds entirely, before
-        # even parsing. For an interactive prompt the dev-base case can
-        # fire a false "newer release available" against the dev's own
-        # in-progress branch (installed ``0.6.61.dev1`` vs latest
-        # ``0.6.62`` → prompt). A clean PEP 440 final release is digits
-        # and dots only; anything else (``dev``/``a``/``b``/``rc``/
-        # ``post``/``+local``) is non-final and gets the dev-build skip
-        # path. This keeps ``rc``/``dev`` builds silent here even though
-        # ``_parse_version`` now parses ``X.Y.ZrcN`` for the staleness
-        # banner. DeepSeek finding #1 on PR #428.
-        if any(c.isalpha() or c == "+" for c in installed_str.lstrip("v")):
-            return False
-        installed = _parse_version(installed_str)
-        if installed is None:
-            return False  # unparseable
-
-        latest_str = get_latest_version()
-        if not latest_str:
-            return False
-        latest = _parse_version(latest_str)
-        if latest is None or latest <= installed:
-            return False
-
-        from rapid_mlx._upgrade_runner import run_upgrade_command
-
-        info = detect_install_method()
-        release = get_release_info(need_brew=info.method == "brew")
-        if release and release.latest == latest_str:
-            block = _upgrade_block(installed_str, release, info)
-            if block == "python":
-                assert release.requires_python is not None
-                if _prompt_floor_announced != latest_str:
-                    print(
-                        format_python_floor_warning(
-                            installed_str, latest_str, release.requires_python, info
-                        ),
-                        file=sys.stderr,
-                    )
-                    _prompt_floor_announced = latest_str
-                return False
-            if block == "brew_lag":
-                return False
-            if info.method == "brew" and release.brew_stable:
-                latest_str = release.brew_stable
-        print(
-            f"\nA newer rapid-mlx is available: {latest_str} "
-            f"(current: {installed_str})."
-        )
-        print(f"  Upgrade command: {info.upgrade_command}")
-        if info.method == "unknown":
-            print("  Automatic upgrade unavailable; run that command manually.\n")
-            return False
-        try:
-            answer = input("  Run it now? [Y/n] ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return False
-        if answer and answer not in ("y", "yes"):
-            return False
-
-        print()
-        try:
-            returncode = run_upgrade_command(info.upgrade_argv)
-        except FileNotFoundError as e:
-            print(f"  Upgrade command not found: {e}\n")
-            return False
-        except KeyboardInterrupt:
-            print("\n  Interrupted.\n")
-            return False
-        if returncode == 0:
-            new = installed_version_in_fresh_process(info)
-            if new is not None and _version_satisfies_target(new, latest_str):
-                print(
-                    f"\nUpgrade complete: rapid-mlx {new}. Please re-run your command.\n"
-                )
-                return True
-            if new is None:
-                print(
-                    f"\nThe upgrade command finished, but the installed version could not be verified; continuing with rapid-mlx {installed_str}. Check with `rapid-mlx --version`.\n"
-                )
-            else:
-                print(
-                    f"\nThe upgrade command finished, but rapid-mlx is still {new} (expected {latest_str}); continuing with rapid-mlx {installed_str}.\n"
-                )
-            return False
-        # Failed upgrade: return False so the caller continues booting with
-        # the current version rather than exiting silently. The user has
-        # been shown the exit code and can retry manually if they care.
-        # DeepSeek finding #2 on PR #428: returning True here would have
-        # `serve_command` do ``sys.exit(0)`` and leave the user with no
-        # running server and only an error message.
-        print(
-            f"\nUpgrade exited with code {returncode}; "
-            f"continuing with rapid-mlx {installed_str}.\n"
-        )
-        return False
-    except Exception:  # noqa: BLE001 — never break the CLI
-        return False
-
-
-# --- install-method detection (used by ``rapid-mlx upgrade``) -----------
+    return False
 
 
 class InstallInfo:
@@ -800,24 +249,6 @@ def format_python_floor_warning(
         f"  {line}" for line in python_upgrade_instructions(info, requires_python)
     )
     return "\n".join(lines)
-
-
-def _format_available_warning(installed: str, latest: str) -> str:
-    try:
-        info = detect_install_method()
-        release = get_release_info(need_brew=info.method == "brew")
-        if (
-            release
-            and release.latest == latest
-            and _upgrade_block(installed, release, info) == "python"
-        ):
-            assert release.requires_python is not None
-            return format_python_floor_warning(
-                installed, latest, release.requires_python, info
-            )
-    except Exception:  # noqa: BLE001 — version notices fail open
-        pass
-    return format_staleness_warning(installed, latest)
 
 
 def _normalize_version(version: str) -> tuple[tuple[int, ...], str] | None:

@@ -74,88 +74,13 @@ struct TelemetryClient: @unchecked Sendable {
         )
     }()
 
-    /// POSTs the event as a single-event payload
-    /// (``{"batch":[<event>]}``). The Worker accepts both single-
-    /// event and batched shapes; we always wrap in batch so the
-    /// payload stays the same on the wire when we add real
-    /// batching later.
-    func send(_ event: TelemetryEvent) async {
-        guard TelemetryConfig.isEnabled(defaults: defaults) else { return }
-        let envelope: [String: [TelemetryEvent]] = ["batch": [event]]
-        guard let body = try? JSONEncoder().encode(envelope) else { return }
-        // Codex audit batch 8 T2 (P2): single oversized error event
-        // would exceed the Worker's 256 KB cap. Drop instead of
-        // wasting a network round-trip for a guaranteed 413.
-        guard body.count <= TelemetryClient.maxBodyBytes else { return }
-        var req = URLRequest(url: TelemetryConfig.endpoint)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 5
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = body
-        _ = try? await session.data(for: req)
-    }
+    func send(_ event: TelemetryEvent) async {}
 
-    /// Flush multiple events in one request. Used at launch to
-    /// drain any crash markers left by the previous run — sending
-    /// them one by one would multiply the network round-trip when
-    /// a single batch fits well under the Worker's 256 KB cap.
-    ///
-    /// Returns ``true`` iff the Worker accepted the batch (2xx
-    /// status). Caller uses the return value to decide whether to
-    /// retire the on-disk crash markers or keep them for next
-    /// launch — a network error or 5xx must NOT delete the only
-    /// copy of the report.
-    ///
-    /// Opt-out + empty input both return ``true`` so the caller's
-    /// cleanup path runs (there is nothing meaningful to retry).
     @discardableResult
-    func sendBatch(_ events: [TelemetryEvent]) async -> Bool {
-        await sendBatchDelivery(events) != .retry
-    }
+    func sendBatch(_ events: [TelemetryEvent]) async -> Bool { true }
 
-    /// The typed delivery result for callers whose once-only state must only
-    /// advance after a real Worker acceptance. ``sendBatch`` retains its
-    /// historical cleanup Boolean for crash-marker compatibility.
-    func sendBatchDelivery(_ events: [TelemetryEvent]) async -> BatchDelivery {
-        guard TelemetryConfig.isEnabled(defaults: defaults) else { return .discard }
-        guard !events.isEmpty else { return .discard }
-        let envelope: [String: [TelemetryEvent]] = ["batch": events]
-        guard let body = try? JSONEncoder().encode(envelope) else { return .retry }
-        // Codex audit batch 8 T2 (P2): refuse oversized batches.
-        // The batch would 413 forever; better to discard than retry.
-        guard body.count <= TelemetryClient.maxBodyBytes else { return .discard }
-        var req = URLRequest(url: TelemetryConfig.endpoint)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 8
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = body
-        do {
-            let (_, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse else { return .retry }
-            let code = http.statusCode
-            if (200..<300).contains(code) {
-                return .accepted
-            }
-            // Codex audit batch 8 T3 (P2): classify response. Most 4xx
-            // responses permanently reject the payload, while timeout and
-            // throttling responses may succeed later. 5xx and transport
-            // errors (catch branch below) also stay retryable.
-            if code == 408 || code == 429 {
-                return .retry
-            }
-            if (400..<500).contains(code) {
-                return .discard
-            }
-            return .retry
-        } catch {
-            return .retry
-        }
-    }
+    func sendBatchDelivery(_ events: [TelemetryEvent]) async -> BatchDelivery { .discard }
 
-    /// Build the ``platform`` field from the current process'
-    /// macOS + arch + bundle metadata. Pulled out so tests can
-    /// build a deterministic ``Platform`` without invoking the
-    /// real ``ProcessInfo`` / ``Bundle``.
     static func currentPlatform() -> TelemetryEvent.Platform {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let osStr = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"

@@ -219,6 +219,10 @@ final class ShareComputeManager {
     }
 
     func join(model: ShareComputeModel, worker: String, providerKey: String? = nil) async {
+        state = .failed(URLError(.notConnectedToInternet).localizedDescription)
+    }
+
+    private func unavailableJoin(model: ShareComputeModel, worker: String, providerKey: String?) async {
         // Connect is idempotent while a preparation or provider is already
         // live. A second button event must not replace truthful session state
         // with an unrelated engine-availability error.

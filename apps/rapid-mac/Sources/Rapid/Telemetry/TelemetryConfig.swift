@@ -1,49 +1,6 @@
 import Foundation
 
-/// Static knobs for the anonymous-usage telemetry pipeline.
-///
-/// We deliberately ship one endpoint and one schema version. A
-/// version bump goes into the source — no remote config, no kill
-/// switch, no A/B. The privacy contract reduces to "the code in
-/// this directory plus this one URL"; users can audit it.
-///
-/// Endpoint is the same Cloudflare Worker the rapid-mlx Python
-/// server posts to (telemetry.rapidmlx.com → R2). The Worker
-/// validates ``schema_version == 1`` and the small required-fields
-/// set; unknown fields pass through, so we can carry rapid-desktop-
-/// specific extras (``error_type``, ``stack_frames``, ``context``)
-/// without forking the Worker.
 enum TelemetryConfig {
-    /// Production endpoint. See ``endpoint`` for the (loopback-only)
-    /// developer override.
-    static let productionEndpoint = URL(string: "https://telemetry.rapidmlx.com/v1/events")!
-
-    /// Where event batches POST. Normally ``productionEndpoint``. A
-    /// developer may set ``RAPID_MLX_TELEMETRY_ENDPOINT`` to a **loopback**
-    /// URL (`http://127.0.0.1:…` / `http://localhost:…`) to point the
-    /// pipeline at a local capture server and audit exactly what the app
-    /// sends. The override is restricted to loopback + `http` so it can
-    /// never redirect a real user's telemetry to an arbitrary remote host.
-    static var endpoint: URL {
-        resolveEndpoint(environment: ProcessInfo.processInfo.environment)
-    }
-
-    /// Testable core of ``endpoint``. Honors ``RAPID_MLX_TELEMETRY_ENDPOINT``
-    /// ONLY when it parses to a loopback ``http`` URL (``127.0.0.1`` /
-    /// ``localhost``); a remote host, an ``https`` remote, or garbage all
-    /// fall back to ``productionEndpoint`` so the override can never exfil
-    /// a real user's telemetry off-box.
-    static func resolveEndpoint(environment: [String: String]) -> URL {
-        if let raw = environment["RAPID_MLX_TELEMETRY_ENDPOINT"],
-           let url = URL(string: raw),
-           url.scheme == "http",
-           let host = url.host,
-           host == "127.0.0.1" || host == "localhost" {
-            return url
-        }
-        return productionEndpoint
-    }
-
     /// Schema version the Worker requires on every event.
     static let schemaVersion = 1
 
@@ -68,11 +25,11 @@ enum TelemetryConfig {
         "com.rapidmlx.rapid.telemetry.sharedConsentMigrated"
 
     /// Per-app-launch session UUID. Lives only for the process.
-    static let sessionID = UUID().uuidString
+    static let sessionID = ""
 
     /// User-facing on/off check. Launch reconciliation installs the default-on
     /// value only after the current policy marker exists.
-    static var isEnabled: Bool { isEnabled(defaults: .standard) }
+    static var isEnabled: Bool { false }
 
     /// Testable variant that reads the opt-out flag from an injected
     /// ``UserDefaults`` rather than the process-wide ``.standard``
@@ -103,8 +60,7 @@ enum TelemetryConfig {
     /// Full decision: the process-level kill switch wins over any stored
     /// consent; otherwise the user's recorded decision (default off).
     static func isEnabled(defaults: UserDefaults, environment: [String: String]) -> Bool {
-        if killSwitchActive(environment: environment) { return false }
-        return defaults.object(forKey: enabledKey) as? Bool ?? false
+        false
     }
 
     /// Name of the process-level kill switch shared with the engine
@@ -154,6 +110,6 @@ enum TelemetryConfig {
         for key in ciEnvironmentKeys where !(environment[key] ?? "").isEmpty {
             return "ci (\(key) is set)"
         }
-        return nil
+        return "Disabled in this build"
     }
 }

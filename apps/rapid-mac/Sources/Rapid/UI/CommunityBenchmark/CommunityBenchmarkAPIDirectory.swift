@@ -29,7 +29,7 @@ struct CommunityBenchmarkAPIDirectory: CommunityBenchmarkDirectory {
     /// Performs one request. Injected so tests exercise this adapter's parsing
     /// and pagination without a network.
     var transport: @Sendable (URLRequest) async throws -> (Data, URLResponse) = {
-        try await URLSession.shared.data(for: $0)
+        _ in throw URLError(.notConnectedToInternet)
     }
     /// Maps a Hugging Face repo id back to the product alias the rest of the
     /// module speaks. The feed identifies models by `repo_id`; Desktop's

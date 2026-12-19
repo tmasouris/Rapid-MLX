@@ -3,12 +3,6 @@ import Foundation
 /// Concrete ``ToolRegistry`` that ships the built-in tools the chat
 /// surface exposes:
 ///
-///   * ``weather`` — no approval, hits Open-Meteo over HTTPS
-///   * ``web_search`` — no approval, backend per ``WebSearchConfig``
-///     (Keenable keyless by default; Parallel / Tavily / Brave with a
-///     key; DuckDuckGo backstop)
-///   * ``browse`` — USER-approved per fetch (``BrowseApprovalStore``),
-///     SSRF-guarded, byte-capped
 ///   * ``read_document`` — no approval, reads only documents the user
 ///     already attached (see below)
 ///
@@ -87,17 +81,39 @@ final class BuiltinToolRegistry: ToolRegistry {
     }
 
     var definitions: [ToolDefinition] {
-        [
-            WebSearchTool.definition,
-            BrowseTool.definition,
-            WeatherTool.definition,
-            ReadDocumentTool.definition,
-        ]
+        [ReadDocumentTool.definition]
+    }
+
+    @MainActor
+    final class AgentTurn: ToolRegistry {
+        private let builtin: BuiltinToolRegistry
+        private let session: AgentSession
+        private let grant: UInt64
+
+        init(_ builtin: BuiltinToolRegistry, session: AgentSession) {
+            self.builtin = builtin
+            self.session = session
+            self.grant = session.searchGrant
+        }
+
+        var definitions: [ToolDefinition] {
+            builtin.definitions + (session.permitsSearch(grant: grant) ? [WebSearchTool.definition] : [])
+        }
+
+        func run(_ call: ToolCall) async -> ToolCallResult {
+            await builtin.run(call, agent: self)
+        }
+
+        fileprivate var permitsSearch: Bool { session.permitsSearch(grant: grant) && !Task.isCancelled }
     }
 
     func run(_ call: ToolCall) async -> ToolCallResult {
+        await run(call, agent: nil)
+    }
+
+    private func run(_ call: ToolCall, agent: AgentTurn?) async -> ToolCallResult {
         let result = await ToolNetworkSession.$current.withValue(networkSession) {
-            await dispatch(call)
+            await dispatch(call, agent: agent)
         }
         // The individual tools don't know the toolCallID at run time, so
         // fill it in here. Classification is centralised at this boundary:
@@ -117,18 +133,10 @@ final class BuiltinToolRegistry: ToolRegistry {
         )
     }
 
-    private func dispatch(_ call: ToolCall) async -> ToolCallResult {
+    private func dispatch(_ call: ToolCall, agent: AgentTurn?) async -> ToolCallResult {
         switch call.function.name {
-        case "web_search":
-            return await runWebSearchWithCredentialRecovery(call)
-        case "browse":
-            return await BrowseTool.run(
-                arguments: call.function.arguments,
-                approval: browseApproval,
-                cache: browseCache
-            )
-        case "weather":
-            return await WeatherTool.run(arguments: call.function.arguments)
+        case "web_search" where agent?.permitsSearch == true:
+            return await runWebSearchWithCredentialRecovery(call, agent: agent)
         case "read_document":
             return await ReadDocumentTool.run(
                 arguments: call.function.arguments,
@@ -140,7 +148,7 @@ final class BuiltinToolRegistry: ToolRegistry {
             // throwing and tearing the chat loop down.
             return ToolCallResult(
                 toolCallID: call.id,
-                content: "unknown tool '\(call.function.name)' — available: web_search, browse, weather, read_document",
+                content: "Tool unavailable for this turn.",
                 isError: true,
                 executed: false
             )
@@ -158,7 +166,7 @@ final class BuiltinToolRegistry: ToolRegistry {
     /// persists the selected recovery for later searches. If Keychain cannot
     /// establish that post-condition, the original failure remains visible.
     private func runWebSearchWithCredentialRecovery(
-        _ call: ToolCall
+        _ call: ToolCall, agent: AgentTurn?
     ) async -> ToolCallResult {
         let provider = webSearch.provider
         let credential = webSearch.credentialSnapshot(for: provider)
@@ -168,7 +176,7 @@ final class BuiltinToolRegistry: ToolRegistry {
         guard provider.recoversRejectedKeyKeylessly,
               key != nil,
               first.failureKind == .webSearchKeyRejected,
-              !Task.isCancelled
+              agent?.permitsSearch == true, webSearch.provider == provider
         else {
             return first
         }

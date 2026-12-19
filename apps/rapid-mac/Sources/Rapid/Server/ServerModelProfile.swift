@@ -488,7 +488,7 @@ enum ServerProfileFetcher {
         baseURL: URL,
         alias: String,
         bearer: String?,
-        session: URLSession = .shared
+        session: URLSession = LocalNetwork.session
     ) async -> ServerModelProfile? {
         let encoded = alias.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? alias
         let url = baseURL.appendingPathComponent("v1/models/\(encoded)")

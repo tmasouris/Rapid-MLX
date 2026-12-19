@@ -67,7 +67,7 @@ final class MCPCatalog {
     private let endpoint: @MainActor () -> (host: String, port: Int, bearer: String?)?
 
     init(
-        session: URLSession = .shared,
+        session: URLSession = LocalNetwork.session,
         endpoint: @escaping @MainActor () -> (host: String, port: Int, bearer: String?)?
     ) {
         self.session = session

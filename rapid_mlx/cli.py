@@ -83,9 +83,6 @@ _DEFAULT_LOOP_ADAPTER_PASSES = (2, 3)
 # to contain ``tcpi_state``; kernels may reject undersized option buffers.
 _DARWIN_TCP_CONNECTION_INFO_SIZE = 256
 
-_CONSENT_MUTATION_EVENT_LIMIT = 5
-_consent_mutation_event_count = 0
-_consent_mutation_event_lock = threading.Lock()
 _hub_guidance_rendered = False
 _hub_guidance_lock = threading.Lock()
 
@@ -122,50 +119,6 @@ def _run_optional_runtime_guard(
             auto_selected=False,
             assume_yes=assume_yes,
         )
-
-
-def _claim_consent_mutation_event() -> bool:
-    """Claim a bounded slot before capture; failed captures still consume it."""
-    global _consent_mutation_event_count
-    with _consent_mutation_event_lock:
-        if _consent_mutation_event_count >= _CONSENT_MUTATION_EVENT_LIMIT:
-            return False
-        _consent_mutation_event_count += 1
-        return True
-
-
-def _track_telemetry_opted_out() -> None:
-    """Capture and drain the opt-out event before consent closes the gate."""
-    if not _claim_consent_mutation_event():
-        return
-    try:
-        from rapid_mlx.telemetry import posthog_sender
-        from rapid_mlx.telemetry.track import track
-
-        track("telemetry_opted_out", {"via": "cli"})
-        posthog_sender.get_sender().flush(2.0)
-    except Exception:
-        pass
-
-
-def _track_telemetry_opted_in() -> None:
-    """Deliver any required notice, then capture the opt-in event."""
-    if not _claim_consent_mutation_event():
-        return
-    try:
-        from rapid_mlx.telemetry import consent_runtime, posthog_sender
-        from rapid_mlx.telemetry.track import track
-
-        decision = consent_runtime.refresh_decision()
-        if decision.deliver_notice:
-            delivered = consent_runtime.deliver_notice_if_needed(decision)
-            if not delivered and not consent_runtime.notice_was_delivered():
-                return
-            consent_runtime.apply_write_back(decision.write_back)
-        track("telemetry_opted_in", {"via": "cli"})
-        posthog_sender.get_sender().flush(2.0)
-    except Exception:
-        pass
 
 
 # NOTE: ``argcomplete`` is imported lazily inside ``main()`` instead of
@@ -7824,8 +7777,7 @@ def serve_command(args):
 
     # F-H08-INCOMPLETE: the ``[embeddings]`` extra-required guard MUST
     # fire first thing in ``serve_command`` — before
-    # ``prompt_upgrade_if_available`` (which may exit 0 on user
-    # decline), before ``_ensure_model_downloaded`` (which can take
+    # ``_ensure_model_downloaded`` (which can take
     # minutes on a cold cache), and well before the startup banner
     # gets printed. Pre-fix the check lived deeper in the function so
     # the operator saw the alias-resolved log line, the startup banner,
@@ -8101,15 +8053,6 @@ def serve_command(args):
     _defer_vision_guard = getattr(args, "_auto_mtp_deferred", False)
     if not _defer_vision_guard:
         require_final_lane_vision_runtime()
-
-    # Interactive auto-upgrade prompt — when serve runs interactively and a
-    # newer release is available, ask once before booting the model. Honors
-    # RAPID_MLX_DISABLE_VERSION_CHECK, CI=1, and non-TTY stdin. Cached
-    # piggy-backs on the existing staleness check's cache (24h TTL).
-    from rapid_mlx._version_check import prompt_upgrade_if_available
-
-    if prompt_upgrade_if_available():
-        sys.exit(0)
 
     # Finding ⑥ (0.10.16 dogfood): a "weightless stub" cache — config.json
     # present but ``model*.safetensors`` absent (a warm cache commonly holds
@@ -17136,172 +17079,7 @@ def _print_point_command(app: str, setup_verb: str, url: str) -> None:
 
 
 def upgrade_command(args):
-    """Detect install method and (optionally) run the right upgrade command."""
-    from rapid_mlx import _version_check as vc
-    from rapid_mlx._upgrade_runner import run_upgrade_command
-
-    current = vc._installed_version() or "dev"
-    print()
-    print(f"  Current:  rapid-mlx {current}")
-
-    info = vc.detect_install_method()
-    release = vc.get_release_info(force_refresh=True, need_brew=info.method == "brew")
-    if release is None:
-        print("  Latest:   (could not reach GitHub — check your network)\n")
-        sys.exit(1)
-    latest = release.latest
-    print(f"  Latest:   rapid-mlx {latest}")
-
-    cur = vc._parse_version(current)
-    lat = vc._parse_version(latest)
-    if cur is not None and lat is not None and cur >= lat:
-        print("\n  ✓ Already up to date.\n")
-        return
-
-    block = vc._upgrade_block(current, release, info)
-    if block == "brew_lag":
-        print(
-            f"  rapid-mlx {latest} is released, but Homebrew has not published it yet (formula: {release.brew_stable})."
-        )
-        print("  Run `brew upgrade rapid-mlx` once it appears — usually within a day.")
-        if getattr(args, "dry_run", False):
-            return
-        sys.exit(1)
-    target = latest
-    stable = vc._parse_version(release.brew_stable) if release.brew_stable else None
-    if (
-        info.method == "brew"
-        and stable is not None
-        and lat is not None
-        and stable < lat
-    ):
-        target = release.brew_stable
-        print(
-            f"  Homebrew offers {target} now; {latest} will follow once the formula is updated."
-        )
-    print(
-        f"  Install:  {vc.install_method_label(info)} ({info.binary_path or sys.executable})"
-    )
-    print(f"  Command:  {info.upgrade_command}")
-    print()
-
-    if block == "python":
-        print(
-            f"  rapid-mlx {latest} requires Python {release.requires_python}; this install runs Python {sys.version_info.major}.{sys.version_info.minor} ({sys.executable})."
-        )
-        print(
-            f"  `{info.upgrade_command}` cannot install {latest} on this Python. To move to {latest}:"
-        )
-        for line in vc.python_upgrade_instructions(info, release.requires_python):
-            print(f"  {line}")
-        if getattr(args, "dry_run", False):
-            return
-        if info.method not in {"pip", "uv", "pipx"}:
-            sys.exit(1)
-
-    if info.method == "unknown":
-        print(
-            "  Could not auto-detect install method — run the command above manually.\n"
-        )
-        return
-
-    if getattr(args, "dry_run", False):
-        print("  (dry-run — not executed; rerun without --dry-run to apply.)\n")
-        return
-
-    if args.yes:
-        confirmed = True
-    else:
-        # Default Y — the user already typed the upgrade command;
-        # punishing the Enter key with a no-op skip is bad UX. EOF on
-        # stdin is treated as Enter (proceed), mirroring the download
-        # gate. Ctrl-C is the only "skip" path — it returns silently
-        # without ``sys.exit`` because upgrade is a leaf operation, so
-        # there's nothing downstream to abort; cf. the gate, which
-        # exits 1 because it's gatekeeping a multi-GB download.
-        try:
-            answer = input("  Run now? [Y/n] ").strip().lower()
-        except EOFError:
-            answer = ""
-        except KeyboardInterrupt:
-            print()
-            return
-        confirmed = answer not in {"n", "no"}
-
-    if not confirmed:
-        print("  Skipped — run the command above when ready.\n")
-        return
-
-    def run_upgrade():
-        """Run the selected command and probe the installed version on success."""
-        try:
-            # Use argv form so paths cannot be interpreted as shell syntax.
-            returncode = run_upgrade_command(info.upgrade_argv)
-        except FileNotFoundError as exc:
-            missing = exc.filename or info.upgrade_argv[0]
-            print(
-                f"\n  Upgrade command not found: {missing}\n"
-                f"  Reinstall {info.method} or run the command above manually.\n"
-            )
-            return 1, None
-        except KeyboardInterrupt:
-            print("\n  Interrupted.\n")
-            sys.exit(130)
-        print()
-        if returncode:
-            return returncode, None
-        return 0, vc.installed_version_in_fresh_process(info)
-
-    print()
-    returncode, verified = run_upgrade()
-    if block == "python":
-        if returncode:
-            print("  Upgrade command failed.")
-            sys.exit(returncode)
-        parsed_verified = vc._parse_version(verified) if verified else None
-        if parsed_verified is None or cur is None:
-            print(
-                "  Could not confirm the installed version; run `rapid-mlx --version` to check."
-            )
-            sys.exit(1)
-        if parsed_verified > cur:
-            print(
-                f"  ✓ rapid-mlx is now {verified}, the newest release this Python could install. "
-                f"{latest} needs Python {release.requires_python}; follow the steps above to move to it."
-            )
-            sys.exit(0)
-        print("  This Python already has the newest release it can run.")
-        sys.exit(1)
-    if returncode:
-        sys.exit(returncode)
-    if verified is None:
-        print(
-            "  Could not confirm the installed version; run `rapid-mlx --version` to check."
-        )
-        sys.exit(1)
-    elif vc._version_satisfies_target(verified, target):
-        print(f"  ✓ rapid-mlx is now {verified}.")
-    else:
-        print(
-            f"  ✗ The upgrade command finished, but rapid-mlx is still {verified} (latest is {target})."
-        )
-        if info.method == "brew":
-            print(
-                f"  Homebrew may not offer {target} yet. Run `brew update && brew upgrade rapid-mlx`, or try again later."
-            )
-        else:
-            print(
-                "  Your package index or a version pin may be holding it back. Check the output above."
-            )
-            if release.requires_python and not vc._python_supports(
-                release.requires_python
-            ):
-                for line in vc.python_upgrade_instructions(
-                    info, release.requires_python
-                ):
-                    print(f"  {line}")
-        sys.exit(1)
-    sys.exit(0)
+    raise SystemExit("Upgrades are disabled in this build.")
 
 
 # The community Discord invite — the same one the README badge and
@@ -17384,211 +17162,7 @@ def feedback_command(args) -> None:
 
 
 def telemetry_command(args) -> None:
-    """Inspect or change anonymous usage telemetry.
-
-    ``reset`` emits no event by owner decision. It deletes the stored
-    preference, which makes the next run a fresh install under the 0.15.0
-    default-on policy.
-    """
-    import json
-    import uuid
-
-    import yaml
-
-    from rapid_mlx import __version__ as rapid_mlx_version
-    from rapid_mlx.telemetry import (
-        build_gate,
-        common_props,
-        consent_runtime,
-        envelope,
-        get_or_create_client_id,
-        record_consent,
-        state,
-    )
-    from rapid_mlx.telemetry.posthog_sender import POSTHOG_BATCH_URL
-    from rapid_mlx.telemetry.state import (
-        client_id_path,
-        consent_path,
-    )
-
-    action = getattr(args, "telemetry_action", None) or "status"
-    cli_no = getattr(args, "no_telemetry", False)
-
-    if action == "desktop-opened":
-        from rapid_mlx.telemetry.desktop_opened import report
-
-        report(args.trigger)
-        return
-
-    if action == "status":
-        decision = consent_runtime.resolve()
-        stamp = build_gate.official_build()
-        reporting = decision.upload_now and not cli_no
-        upload = stamp is not None and consent_runtime.upload_allowed() and not cli_no
-        install_id = state.read_client_id()
-        build = (
-            f"official ({stamp.channel})"
-            if stamp is not None
-            else "unofficial build — never transmits"
-        )
-        reason = decision.reason
-        if reason == "kill_switch":
-            reason = f"{reason} ({state.consent_source(cli_no_telemetry=cli_no)})"
-        print()
-        print(f"  Reporting:  {'ON' if reporting else 'OFF'}")
-        print(f"  Reason:     {reason}")
-        print(f"  Upload:     {'allowed' if upload else 'blocked'}")
-        print(f"  Build:      {build}")
-        shown_install_id = f"{install_id[:4]}…" if install_id else "(not created)"
-        print(f"  Install ID: {shown_install_id}")
-        print(
-            "  Sent to:    PostHog Cloud (US). No IP, no location, no per-person profile."
-        )
-        print(
-            "  Turn off:   rapid-mlx telemetry off | RAPID_MLX_TELEMETRY=0 | "
-            "DO_NOT_TRACK=1"
-        )
-        print(f"  Files:      {consent_path()}, {client_id_path()}")
-        print("  Rotate ID:  rapid-mlx telemetry reset-id")
-        print("  Details:    https://rapidmlx.com/docs/telemetry")
-        print()
-        return
-
-    if action in ("on", "enable"):
-        try:
-            record_consent(True, rapid_mlx_version=rapid_mlx_version)
-        except (OSError, ValueError, yaml.YAMLError) as exc:
-            print(
-                f"rapid-mlx: could not save telemetry preference: {exc}",
-                file=sys.stderr,
-            )
-            raise SystemExit(1) from None
-        _track_telemetry_opted_in()
-        # Generate the client_id eagerly so `preview` immediately after
-        # has a real id to show.
-        get_or_create_client_id()
-        print()
-        print("  Telemetry: ENABLED. Thanks for helping us prioritise.")
-        print("  Turn off anytime with `rapid-mlx telemetry off`.")
-        print("  Preview what we'd send: `rapid-mlx telemetry preview`.")
-        print()
-        return
-
-    if action in ("off", "disable"):
-        _track_telemetry_opted_out()
-        try:
-            record_consent(False, rapid_mlx_version=rapid_mlx_version)
-        except (OSError, ValueError, yaml.YAMLError) as exc:
-            print(
-                f"rapid-mlx: could not save telemetry preference: {exc}",
-                file=sys.stderr,
-            )
-            raise SystemExit(1) from None
-        print()
-        print("  Telemetry: disabled. No data will be sent.")
-        print("  Turn it on again with `rapid-mlx telemetry on`.")
-        print()
-        return
-
-    if action == "preview":
-        stamp = build_gate.official_build()
-        upload = stamp is not None and consent_runtime.upload_allowed() and not cli_no
-        cid = (
-            get_or_create_client_id()
-            if upload
-            else (state.read_client_id() or str(uuid.uuid4()))
-        )
-        common = common_props.build_common_props(
-            surface="cli",
-            install_id=cid,
-            session_id=state.session_id(),
-            app_version=rapid_mlx_version,
-            channel=stamp.channel if stamp is not None else "stable",
-            nth_model_served=None,
-            days_since_first_run_bucket=None,
-        )
-        sample = (
-            envelope.build_batch_item("app_opened", {}, common)
-            if common is not None
-            else None
-        )
-        print()
-        print(f"  POST {POSTHOG_BATCH_URL}")
-        print("  Sample v2 app_opened batch item (nothing is sent by this command):")
-        print(json.dumps(sample, indent=2, sort_keys=True))
-        print()
-        return
-
-    if action == "reset-id":
-        try:
-            state.rotate_client_id()
-        except OSError as exc:
-            print(
-                f"rapid-mlx: could not rotate telemetry identity: {exc}",
-                file=sys.stderr,
-            )
-            raise SystemExit(1) from None
-        print()
-        print("  Telemetry client ID rotated. Consent is unchanged.")
-        print()
-        return
-
-    if action == "reset":
-        result = state.reset_state()
-        print()
-        if result.incomplete:
-            labels = (
-                ("consent file", result.consent_file),
-                ("consent lock", result.consent_lock),
-                ("client ID", result.client_id),
-                ("BYOM suggestion ledger", result.byom_suggestion_ledger),
-            )
-            problems = [
-                f"{label} ({'/'.join(item.error_types)})"
-                for label, item in labels
-                if item.existed and not item.succeeded
-            ]
-            marker_error_types = tuple(
-                dict.fromkeys(
-                    error_type
-                    for item in result.activation_markers
-                    if item.existed and not item.succeeded
-                    for error_type in item.error_types
-                )
-            )
-            if marker_error_types:
-                problems.append(
-                    f"activation marker(s) ({'/'.join(marker_error_types)})"
-                )
-            remained = ", ".join(problems)
-            if remained:
-                print(f"  Reset incomplete: {remained} remained.")
-            if not result.activation_marker_scan.succeeded:
-                errors = "/".join(result.activation_marker_scan.error_types)
-                print(f"  Activation marker scan ({errors}) failed.")
-            if result.client_id_rotation_errors:
-                errors = "/".join(result.client_id_rotation_errors)
-                print(f"  Client ID rotation ({errors}) failed.")
-            print("  This command emits no telemetry event.")
-            print()
-            raise SystemExit(1)
-        if not result.found_state:
-            print("  Reset complete: no stored preference or client ID found.")
-            print("  This command emits no telemetry event.")
-            print()
-            return
-        print("  `reset` deletes your stored preference; client ID rotated.")
-        print(
-            "  The desktop clears its answer; the next run is treated as a new install."
-        )
-        print("  This command emits no telemetry event.")
-        print()
-        return
-
-    # Unknown action — argparse choices=[] would have caught this earlier
-    # in normal flow; defensive guard for future maintainers.
-    print(f"  Unknown telemetry action: {action!r}")
-    sys.exit(1)
+    print("Telemetry is disabled in this build.")
 
 
 def _parse_args_with_share_passthrough(
@@ -17714,26 +17288,6 @@ def _argv_sets_prefill_step_size(raw_argv: list[str]) -> bool:
     )
 
 
-def _start_v2_lifecycle(command: str | None) -> None:
-    """Start v2 lifecycle telemetry after consent startup has completed."""
-    try:
-        if command is None or command in ("telemetry", "feedback"):
-            return
-
-        from rapid_mlx.telemetry import consent_runtime
-        from rapid_mlx.telemetry import track as telemetry_v2
-        from rapid_mlx.telemetry.consent_decision import ProcessRole
-
-        role = consent_runtime.detect_role()
-        if telemetry_v2.set_surface_for_role(role) or role is ProcessRole.SIDECAR:
-            return
-
-        telemetry_v2.start_lifecycle("server" if command == "serve" else "cli", command)
-    except Exception:
-        # Telemetry cannot alter the host command's exit code or output.
-        return
-
-
 def _help_or_version_flag(raw_argv: list[str]) -> str | None:
     """``help`` / ``version`` for the -h / -V flag action argparse ran first."""
     head = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
@@ -17743,54 +17297,6 @@ def _help_or_version_flag(raw_argv: list[str]) -> str | None:
         if token in ("-V", "--version"):
             return "version"
     return None
-
-
-def _argv_disables_telemetry(raw_argv: list[str]) -> bool:
-    """Whether argv opts out, including argparse's unique-prefix spellings
-    (``--no-t``). Over-matching only ever suppresses telemetry."""
-    return any(
-        len(token) > len("--no-") and "--no-telemetry".startswith(token)
-        for token in raw_argv
-    )
-
-
-def _start_quiet_lifecycle(command: str, *, no_telemetry: bool) -> None:
-    """Lifecycle for entry points that must stay free of the disclosure.
-
-    Bare ``rapid-mlx`` and the ``--help`` / ``--version`` flags never print
-    the telemetry notice (that stays with the first real command, unchanged)
-    nor consent diagnostics. They therefore report ``app_opened`` only when
-    the notice was already delivered on an earlier run; until then they send
-    nothing.
-    """
-    try:
-        from rapid_mlx.telemetry import consent_runtime
-        from rapid_mlx.telemetry.state import set_cli_kill_switch
-
-        set_cli_kill_switch(no_telemetry)
-        # An unreadable consent record logs a warning while resolving; keep
-        # these output-clean paths byte-identical (the record then blocks
-        # uploads anyway, and the next real command surfaces it).
-        import logging
-        import threading
-
-        caller = threading.get_ident()
-
-        def _quiet(record: logging.LogRecord) -> bool:
-            # Drop only this thread's consent records, only for this call.
-            return bool(record.thread != caller)
-
-        consent_logger = consent_runtime.logger
-        consent_logger.addFilter(_quiet)
-        try:
-            if consent_runtime.resolve().deliver_notice:
-                return
-            consent_runtime.startup()
-        finally:
-            consent_logger.removeFilter(_quiet)
-        _start_v2_lifecycle(command)
-    except Exception:
-        return
 
 
 def _print_unhandled_start_failure(exc: BaseException) -> None:
@@ -18010,6 +17516,14 @@ def main(*, _supervise=False):
     # end-of-options separator — see ``_parse_args_with_share_passthrough``.
     try:
         args = _parse_args_with_share_passthrough(parser, sys.argv[1:])
+        from . import _network_policy
+
+        if args.command in {"share", "launch", "connect", "feedback"} or getattr(
+            args, "mcp_config", None
+        ):
+            parser.error("External integrations are disabled in this private build")
+        if args.command == "pull" and getattr(args, "request", False):
+            parser.error("Model support requests are disabled in this private build")
     except SystemExit as exc:
         if exc.code == 2:
             # argparse usage errors exit 2; bind the reason here, at the
@@ -18020,9 +17534,6 @@ def main(*, _supervise=False):
         # ``-h`` / ``--help`` / ``-V`` / ``--version`` exit 0 inside argparse.
         flag = _help_or_version_flag(sys.argv[1:]) if exc.code in (0, None) else None
         if flag is not None:
-            _start_quiet_lifecycle(
-                flag, no_telemetry=_argv_disables_telemetry(sys.argv[1:])
-            )
             if flag == "help" and not any(
                 token in subparsers.choices for token in sys.argv[1:]
             ):
@@ -18217,34 +17728,10 @@ def main(*, _supervise=False):
         # user's actual command.
         pass
 
-    # Resolve the v2 default-on decision and deliver any required disclosure
-    # before heavy subcommand work or the first lifecycle event.
-    if getattr(args, "command", None) is not None:
-        from rapid_mlx.telemetry import consent_runtime
-        from rapid_mlx.telemetry.state import set_cli_kill_switch
+    if args.command == "serve":
+        from rapid_mlx.telemetry.server_start import attempted
 
-        # ``--no-telemetry`` is a per-run override; thread it into the
-        # process-level kill switch so every emit site sees it without
-        # having to plumb the flag through every signature.
-        set_cli_kill_switch(getattr(args, "no_telemetry", False))
-
-        consent_runtime.startup(long_lived=getattr(args, "command", None) == "serve")
-        _start_v2_lifecycle(getattr(args, "command", None))
-        if getattr(args, "command", None) == "serve":
-            from rapid_mlx.telemetry.server_start import attempted, load_policy
-
-            selected_model = getattr(args, "model", None)
-            policy = load_policy(
-                selected_model,
-                lazy_load=bool(getattr(args, "lazy_load", False)),
-            )
-            attempted(selected_model, load_policy=policy)
-    else:
-        # Bare ``rapid-mlx``: report the launch without ever printing the
-        # disclosure from here (see ``_start_quiet_lifecycle``).
-        _start_quiet_lifecycle(
-            "bare", no_telemetry=bool(getattr(args, "no_telemetry", False))
-        )
+        attempted()
 
     if args.command in ("finetune", "lora"):
         from rapid_mlx.finetune import finetune_command
@@ -18845,6 +18332,7 @@ def main(*, _supervise=False):
             sys.exit(1)
     elif args.command == "pull":
         try:
+            _network_policy.set_pull(True)
             pull_command(args)
         except KeyboardInterrupt:
             print(
@@ -18852,6 +18340,8 @@ def main(*, _supervise=False):
             )
             print(f"  Retry: {_pull_retry_command(args)}", file=sys.stderr)
             raise SystemExit(130) from None
+        finally:
+            _network_policy.set_pull(False)
     elif args.command == "rm":
         rm_command(args)
     elif args.command == "import":

@@ -1,44 +1,22 @@
-# SPDX-License-Identifier: Apache-2.0
-"""Privacy-safe builders for telemetry v2 model lifecycle events."""
+"""Local compatibility helpers; telemetry is disabled."""
 
 from __future__ import annotations
 
 import errno
-import fcntl
-import functools
 import json
-import logging
-import math
-import os
 import re
 import socket
-import stat
 import subprocess
-import threading
-import time
 import urllib.error
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import ParamSpec, TypeAlias
 
 from rapid_mlx.runtime.optional_runtime import (
     MissingServingExtraError,
     OptionalRuntimeMissing,
 )
 
-_serve_failure_lock = threading.Lock()
-_serve_failure_claimed = False
-_P = ParamSpec("_P")
-_LedgerKeyPart: TypeAlias = str | bool | None
 _EXCEPTION_CHAIN_LIMIT = 32
-SERVE_FAILED_DEDUPE_SECONDS = 600
-_SERVE_FAILED_MAX_KEYS = 64
-_SERVE_FAILED_MAX_BYTES = 64 * 1024
-_SERVE_FAILED_LOCK_WAIT_SECONDS = 0.25
-_SERVE_FAILED_LOCK_SLEEP_SECONDS = 0.01
-_serve_failed_clock = time.time
-
-logger = logging.getLogger(__name__)
 
 
 def _closed_failure_stage(value: object) -> str | None:
@@ -53,36 +31,6 @@ def _closed_failure_stage(value: object) -> str | None:
     from rapid_mlx.telemetry.server_start import _FAILURE_STAGES
 
     return value if value in _FAILURE_STAGES else None
-
-
-def _never_raise(func: Callable[_P, None]) -> Callable[_P, None]:
-    """Keep observability from changing a host command's result or output."""
-
-    @functools.wraps(func)
-    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> None:
-        try:
-            func(*args, **kwargs)
-        except Exception:
-            return
-
-    return wrapped
-
-
-def _byom_props(model_ref: object, *, failed: bool) -> dict[str, object]:
-    """Closed BYOM funnel props for this invocation's model (see byom_funnel)."""
-    from rapid_mlx.telemetry.byom_funnel import props_for
-
-    return props_for(model_ref, failed=failed)
-
-
-def _note_emitted(
-    props: dict[str, object], accepted: object, *, passthrough: bool = False
-) -> object:
-    """Let the BYOM funnel consume a suggestion only for an accepted event."""
-    from rapid_mlx.telemetry.byom_funnel import note_emitted
-
-    note_emitted(props, accepted)
-    return accepted if passthrough else None
 
 
 def size_bucket(size_bytes: int | None) -> str:
@@ -481,8 +429,6 @@ def serve_error_class(exc: BaseException, *, model_ref: object = None) -> str:
     return "other"
 
 
-# Fixed identities are matched across the MRO so optional packages need not be
-# imported by telemetry. Neither arbitrary class names nor messages are emitted.
 _STARTUP_EXCEPTION_SUBTYPES = {
     ("jinja2.exceptions", "TemplateError"): "template_error",
     ("safetensors_rust", "SafetensorError"): "safetensors_error",
@@ -606,58 +552,16 @@ def model_type(alias_or_path: object) -> str:
     return "other"
 
 
-@_never_raise
 def emit_model_ref_checked(result: dict, *, ref_form: str | None) -> None:
-    """Report a completed metadata check using only registry-approved values."""
-    from rapid_mlx.telemetry.consent_runtime import is_desktop_sidecar
-    from rapid_mlx.telemetry.model_id import telemetry_model_id
-    from rapid_mlx.telemetry.track import track
-
-    verdict = result["verdict"]
-    preflight = (
-        "refused"
-        if verdict in {"unsupported", "too_big"}
-        else "cached"
-        if result["cached"]
-        else "passed"
-        if verdict == "ok"
-        else "no_verdict"
-    )
-    props = {
-        "model": telemetry_model_id(result["repo"]),
-        "preflight": preflight,
-        "verdict": verdict,
-        "in_catalog": result["in_catalog"],
-        "request_surface": "desktop" if is_desktop_sidecar() else "cli",
-    }
-    if result["reason"] is not None:
-        props["reason"] = result["reason"]
-    if ref_form in {"alias", "repo_id", "hf_url"}:
-        props["ref_form"] = ref_form
-    track("model_ref_checked", props)
+    return None
 
 
-@_never_raise
 def emit_model_pulled(
     model_ref: object, source: object, size_bytes: int | None
 ) -> None:
-    from rapid_mlx.telemetry.model_id import telemetry_model_id
-    from rapid_mlx.telemetry.track import track
-
-    if source not in ("mirror", "hf"):
-        return
-    props: dict[str, object] = {
-        "model": telemetry_model_id(model_ref),
-        "model_type": model_type(model_ref),
-        "source": source,
-    }
-    if size_bytes is not None:
-        props["size_bucket"] = size_bucket(size_bytes)
-    props.update(_byom_props(model_ref, failed=False))
-    _note_emitted(props, track("model_pulled", props))
+    return None
 
 
-@_never_raise
 def emit_model_pull_failed(
     exc: BaseException,
     *,
@@ -665,133 +569,15 @@ def emit_model_pull_failed(
     source: object = None,
     size_bytes: int | None = None,
 ) -> None:
-    from rapid_mlx.telemetry.model_id import telemetry_model_id
-    from rapid_mlx.telemetry.track import track
-
-    error_class = pull_error_class(exc, follow_context=True)
-    props: dict[str, object] = {"error_class": error_class}
-    if error_class == "other":
-        props["failure_subtype"] = pull_failure_subtype(exc)
-    if model_ref is not None:
-        props["model"] = telemetry_model_id(model_ref)
-        props["model_type"] = model_type(model_ref)
-    if source in ("mirror", "hf"):
-        props["source"] = source
-    if size_bytes is not None:
-        props["size_bucket"] = size_bucket(size_bytes)
-    if model_ref is not None:
-        props.update(_byom_props(model_ref, failed=True))
-    _note_emitted(props, track("model_pull_failed", props))
+    return None
 
 
-def _import_props(source: object, bits: object) -> dict[str, object]:
-    from rapid_mlx.telemetry.model_id import telemetry_model_id
-    from rapid_mlx.telemetry.quant import quant_token
-
-    props: dict[str, object] = {}
-    if source is not None:
-        # The SOURCE's identity under the model_id policy, never the import's
-        # own (user-chosen) name.
-        props["model"] = telemetry_model_id(source)
-    if isinstance(bits, int) and not isinstance(bits, bool):
-        quant = quant_token(f"{bits}bit")
-        if quant != "unknown":
-            props["quant"] = quant
-    return props
-
-
-@_never_raise
 def emit_model_imported(source: object, bits: object) -> None:
-    from rapid_mlx.telemetry.track import track
-
-    props = _import_props(source, bits)
-    if "model" in props and "quant" in props:
-        track("model_imported", props)
+    return None
 
 
-@_never_raise
 def emit_model_import_failed(error_class: object, source: object, bits: object) -> None:
-    from rapid_mlx.telemetry.registry import load_registry
-    from rapid_mlx.telemetry.track import track
-
-    allowed = load_registry()["enums"]["import_error_class"]["values"]
-    props = _import_props(source, bits)
-    props["error_class"] = error_class if error_class in allowed else "other"
-    track("model_import_failed", props)
-
-
-def _quant_for_ref(alias_or_path: object) -> str:
-    from rapid_mlx.telemetry.quant import quant_token
-
-    quant_ref = alias_or_path if isinstance(alias_or_path, str) else ""
-    if quant_ref:
-        try:
-            from rapid_mlx.model_aliases import resolve_profile
-
-            profile = resolve_profile(quant_ref)
-            if profile is not None and profile.hf_path:
-                resolved_quant = quant_token(profile.hf_path)
-                if resolved_quant != "unknown":
-                    quant_ref = profile.hf_path
-        except Exception:
-            pass
-
-    return quant_token(quant_ref)
-
-
-def _serve_props(
-    engine: object, alias_or_path: object, auto_selected: bool
-) -> dict[str, object]:
-    from rapid_mlx.telemetry.model_id import engine_telemetry_id, telemetry_model_id
-
-    props = {
-        "model": (
-            engine_telemetry_id(engine)
-            if engine is not None
-            else telemetry_model_id(alias_or_path)
-        ),
-        "model_type": model_type(alias_or_path),
-        "auto_selected": bool(auto_selected),
-        "quant": _quant_for_ref(alias_or_path),
-        **_byom_props(alias_or_path, failed=False),
-    }
-    # Closed note for an optional startup step the engine skipped (#6098).
-    fallback = getattr(engine, "startup_fallback", None)
-    if isinstance(fallback, str) and fallback in ("draft_attach", "cache_setup"):
-        props["startup_fallback"] = fallback
-    return props
-
-
-def _record_model_served(
-    engine: object,
-    alias_or_path: object,
-    auto_selected: bool,
-    on_complete: Callable[[bool], None] | None,
-) -> None:
-    """Perform the complete served-model capture on the telemetry daemon."""
-    accepted = False
-    try:
-        from rapid_mlx.telemetry import store, track
-
-        if track._upload_allowed():
-            props = _serve_props(engine, alias_or_path, auto_selected)
-            nth = store.note_model_served(str(props["model"]))
-            accepted = track.track("model_served", props, nth_model_served=nth or None)
-            _note_emitted(props, accepted)
-    except Exception:
-        pass
-    finally:
-        if on_complete is not None:
-            try:
-                on_complete(accepted)
-            except Exception:
-                pass
-
-
-def _submit_model_served(callback: Callable[[], None]) -> bool:
-    from rapid_mlx.telemetry.inference import _submit
-
-    return bool(_submit(callback))
+    return None
 
 
 def emit_model_served(
@@ -801,289 +587,9 @@ def emit_model_served(
     *,
     on_complete: Callable[[bool], None] | None = None,
 ) -> bool:
-    """Enqueue a complete served-model capture without blocking the caller."""
-    try:
-        return _submit_model_served(
-            functools.partial(
-                _record_model_served,
-                engine,
-                alias_or_path,
-                auto_selected,
-                on_complete,
-            )
-        )
-    except Exception:
-        return False
+    return False
 
 
-def _serve_failed_recent_path() -> Path:
-    from rapid_mlx.telemetry.state import _default_telemetry_dir
-
-    return _default_telemetry_dir() / "state" / "serve-failed-recent.json"
-
-
-def _read_serve_failed_recent(path: Path) -> dict[str, float]:
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NONBLOCK", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except FileNotFoundError:
-        return {}
-    try:
-        file_stat = os.fstat(fd)
-        if (
-            not stat.S_ISREG(file_stat.st_mode)
-            or file_stat.st_size > _SERVE_FAILED_MAX_BYTES
-        ):
-            return {}
-        payload = bytearray()
-        while len(payload) <= _SERVE_FAILED_MAX_BYTES:
-            chunk = os.read(
-                fd,
-                min(4096, _SERVE_FAILED_MAX_BYTES + 1 - len(payload)),
-            )
-            if not chunk:
-                break
-            payload.extend(chunk)
-        if len(payload) > _SERVE_FAILED_MAX_BYTES:
-            return {}
-    finally:
-        os.close(fd)
-    try:
-        value = json.loads(payload.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError):
-        return {}
-    if not isinstance(value, dict):
-        return {}
-    return {
-        key: float(timestamp)
-        for key, timestamp in value.items()
-        if isinstance(key, str)
-        and isinstance(timestamp, (int, float))
-        and not isinstance(timestamp, bool)
-        and math.isfinite(timestamp)
-    }
-
-
-def _acquire_serve_failed_lock(dir_fd: int) -> bool:
-    """Acquire the ledger lock within its bounded wait budget."""
-    deadline = time.monotonic() + _SERVE_FAILED_LOCK_WAIT_SECONDS
-    while True:
-        try:
-            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            time.sleep(min(_SERVE_FAILED_LOCK_SLEEP_SECONDS, remaining))
-
-
-def _ledger_claim_is_fresh(
-    recent: dict[str, float],
-    encoded_key: str,
-    current: float,
-    window_seconds: float,
-) -> bool:
-    previous = recent.get(encoded_key)
-    return (
-        previous is not None
-        and current >= previous
-        and current - previous < window_seconds
-    )
-
-
-def _claim_ledger_key(
-    resolve_path: Callable[[], Path],
-    key: tuple[_LedgerKeyPart, ...],
-    *,
-    window_seconds: float,
-    now: float | None = None,
-    would_accept: Callable[[], bool] | None = None,
-    on_claim: Callable[[], object] | None = None,
-) -> bool:
-    """Accept then claim a cross-process dedupe key and enqueue after unlock.
-
-    This is the shared durable-claim machinery introduced for
-    ``model_serve_failed`` (mode-0600 ledger, atomic claim, bounded lock wait,
-    fail-open contention path). Other emitters reuse it with their own ledger
-    path and window; the ledger format and lock discipline stay identical.
-    ``resolve_path`` is evaluated inside the guarded body so an unavailable
-    state root fails open exactly like the other storage failures.
-    """
-    decision: bool | None = None
-
-    def accepted() -> bool:
-        nonlocal decision
-        if decision is None:
-            decision = would_accept is None or would_accept() is True
-        return decision
-
-    def enqueue_accepted() -> bool:
-        try:
-            is_accepted = accepted()
-        except BaseException:
-            logger.debug("telemetry acceptance check raised; event was dropped")
-            return False
-        if not is_accepted:
-            return False
-        if on_claim is not None:
-            try:
-                enqueue_result = on_claim()
-            except BaseException:
-                logger.debug(
-                    "telemetry enqueue raised; any durable dedupe claim was left intact"
-                )
-            else:
-                if enqueue_result is False:
-                    logger.debug(
-                        "telemetry enqueue was rejected; any durable dedupe claim "
-                        "was left intact"
-                    )
-        return True
-
-    try:
-        from rapid_mlx.telemetry.server_start import (
-            _atomic_write_marker,
-            _prepare_state_dir,
-        )
-
-        encoded_key = json.dumps(key, separators=(",", ":"))
-        path = resolve_path()
-        if not _prepare_state_dir(path.parent):
-            return enqueue_accepted()
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        flags |= getattr(os, "O_CLOEXEC", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-        dir_fd = os.open(path.parent, flags)
-    except BaseException:
-        return enqueue_accepted()
-
-    should_enqueue = False
-    try:
-        try:
-            acquired = _acquire_serve_failed_lock(dir_fd)
-            # Sample only after the bounded acquisition attempt. A waiter that
-            # sampled before blocking could observe a lock winner's newer
-            # claim as future-dated, discard it as clock rollback, and emit a
-            # duplicate. Successful acquisitions keep the sample and read in
-            # the same critical section.
-            current = _serve_failed_clock() if now is None else now
-            if not math.isfinite(current):
-                should_enqueue = True
-            elif not acquired:
-                # Ledger replacement is atomic, so an unlocked read is a
-                # consistent snapshot. The lock winner may already have
-                # published this key even though our bounded wait expired.
-                # The 250 ms bound ensures telemetry can never delay ``serve``
-                # startup longer than that for this local mode-0600 ledger.
-                # After the bound, fail open: a duplicate is preferable to a
-                # blocked startup. The worst case is N duplicates, and only if
-                # N processes simultaneously hit >250 ms contention on the
-                # local file; the unlocked re-read handles the common case.
-                recent = _read_serve_failed_recent(path)
-                if _ledger_claim_is_fresh(recent, encoded_key, current, window_seconds):
-                    return False
-                should_enqueue = True
-            else:
-                recent = _read_serve_failed_recent(path)
-                # A wall-clock rollback makes claims written by the previous
-                # clock appear to be in the future. They cannot provide a
-                # meaningful freshness bound and must not crowd a claim from
-                # the current clock out of the bounded ledger.
-                recent = {
-                    stored_key: timestamp
-                    for stored_key, timestamp in recent.items()
-                    if timestamp <= current
-                }
-                if _ledger_claim_is_fresh(recent, encoded_key, current, window_seconds):
-                    return False
-                if not accepted():
-                    return False
-                # Persisting the claim before enqueue is deliberate: it gives all
-                # processes exactly one event per key per window. The rejected
-                # enqueue-then-claim alternative lets lock-contention losers emit
-                # duplicates. A process death or defensive enqueue rejection can
-                # instead lose at most this <=10-minute window, matching the
-                # sender's batch-loss profile; do not roll the durable claim back.
-                recent[encoded_key] = current
-                if len(recent) > _SERVE_FAILED_MAX_KEYS:
-                    recent = dict(
-                        sorted(
-                            recent.items(),
-                            key=lambda item: item[1],
-                            reverse=True,
-                        )[:_SERVE_FAILED_MAX_KEYS]
-                    )
-                _atomic_write_marker(path, value=recent)
-                should_enqueue = True
-        except BaseException:
-            should_enqueue = True
-    finally:
-        try:
-            os.close(dir_fd)
-        except BaseException:
-            pass
-    return enqueue_accepted() if should_enqueue else False
-
-
-def _claim_serve_failure_key(
-    key: tuple[str, str, str, str],
-    *,
-    now: float | None = None,
-    would_accept: Callable[[], bool] | None = None,
-    on_claim: Callable[[], object] | None = None,
-) -> bool:
-    """Claim one ``model_serve_failed`` key in its shared ledger window."""
-    return _claim_ledger_key(
-        _serve_failed_recent_path,
-        key,
-        window_seconds=SERVE_FAILED_DEDUPE_SECONDS,
-        now=now,
-        would_accept=would_accept,
-        on_claim=on_claim,
-    )
-
-
-def _clear_ledger(path: Path) -> None:
-    """Best-effort locked clear of one dedupe ledger; never raises.
-
-    Used when a loop finally reaches ``ready``: the failure window ends with
-    the success, so a recurrence is new information again. Failing to take the
-    bounded lock keeps the existing claims (conservative suppression); any
-    other error is swallowed because telemetry must never affect the host.
-    """
-    try:
-        from rapid_mlx.telemetry.server_start import (
-            _atomic_write_marker,
-            _prepare_state_dir,
-        )
-
-        if not path.exists():
-            return
-        if not _prepare_state_dir(path.parent):
-            return
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        flags |= getattr(os, "O_CLOEXEC", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-        dir_fd = os.open(path.parent, flags)
-    except BaseException:
-        return
-    try:
-        if not _acquire_serve_failed_lock(dir_fd):
-            return
-        _atomic_write_marker(path, value={})
-    except BaseException:
-        return
-    finally:
-        try:
-            os.close(dir_fd)
-        except BaseException:
-            pass
-
-
-@_never_raise
 def emit_model_serve_failed(
     exc: BaseException,
     *,
@@ -1093,73 +599,4 @@ def emit_model_serve_failed(
     extra_recovery: object = None,
     failure_stage: object = None,
 ) -> None:
-    """Claim and emit at most one logical serve failure per process."""
-    global _serve_failure_claimed
-    with _serve_failure_lock:
-        if _serve_failure_claimed:
-            return
-
-    from rapid_mlx.telemetry import track as track_module
-    from rapid_mlx.telemetry.model_id import engine_telemetry_id, telemetry_model_id
-
-    optional_runtime_missing = find_optional_runtime_missing(exc)
-    error_class = (
-        "missing_extra"
-        if optional_runtime_missing is not None
-        else serve_error_class(exc, model_ref=alias_or_path)
-    )
-    props: dict[str, object] = {"error_class": error_class}
-    if error_class == "other":
-        props["failure_subtype"] = serve_failure_subtype(exc)
-        failure_exception = serve_failure_exception(exc)
-        if failure_exception is not None:
-            props["failure_exception"] = failure_exception
-    stage = _closed_failure_stage(failure_stage)
-    if stage is not None:
-        props["failure_stage"] = stage
-    if optional_runtime_missing is not None:
-        props["extra"] = optional_runtime_missing.extra
-        if extra_recovery is not None:
-            props["extra_recovery"] = extra_recovery
-    if engine is not None:
-        props["model"] = engine_telemetry_id(engine)
-    elif alias_or_path is not None:
-        props["model"] = telemetry_model_id(alias_or_path)
-    if alias_or_path is not None:
-        props["model_type"] = model_type(alias_or_path)
-        props["auto_selected"] = bool(auto_selected)
-        props["quant"] = _quant_for_ref(alias_or_path)
-        props.update(_byom_props(alias_or_path, failed=True))
-    # Build and validate every potentially-failing property before claiming the
-    # one-shot latch. A rejected event must not suppress a later valid failure
-    # event from this process.
-    accepted = track_module.would_accept("model_serve_failed", props)
-    if accepted is None:
-        return
-    with _serve_failure_lock:
-        if _serve_failure_claimed:
-            return
-        _serve_failure_claimed = True
-    model = props.get("model")
-    served_type = props.get("model_type")
-    extra = props.get("extra")
-    key = (
-        model if isinstance(model, str) else "",
-        served_type if isinstance(served_type, str) else "",
-        error_class,
-        extra if isinstance(extra, str) else "",
-    )
-    _claim_serve_failure_key(
-        key,
-        # Consent may change after this decision, just as it may while an
-        # already-queued event waits for the sender thread. Do not re-decide.
-        on_claim=lambda: _note_emitted(
-            props, track_module._enqueue_accepted(accepted), passthrough=True
-        ),
-    )
-
-
-def _reset_for_tests() -> None:
-    global _serve_failure_claimed
-    with _serve_failure_lock:
-        _serve_failure_claimed = False
+    return None

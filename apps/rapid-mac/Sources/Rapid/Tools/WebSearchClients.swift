@@ -64,11 +64,28 @@ enum ToolNetworkSession {
     @TaskLocal static var current: URLSession = .shared
 }
 
+private final class RejectSearchRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? { nil }
+}
+
 private func streamCappedData(
     for request: URLRequest,
     byteCap: Int
 ) async throws -> (Data, URLResponse) {
-    let (stream, response) = try await ToolNetworkSession.current.bytes(for: request)
+    guard let url = request.url, url.scheme == "https", (url.port ?? 443) == 443,
+          let host = url.host,
+          ["api.search.brave.com", "api.tavily.com", "api.keenable.ai", "api.parallel.ai"].contains(host)
+    else { throw URLError(.unsupportedURL) }
+    let (stream, response) = try await ToolNetworkSession.current.bytes(
+        for: request, delegate: RejectSearchRedirects()
+    )
+    if let http = response as? HTTPURLResponse, (300..<400).contains(http.statusCode) {
+        throw URLError(.httpTooManyRedirects)
+    }
     var data = Data()
     data.reserveCapacity(min(byteCap, 64 * 1024))
     for try await byte in stream {
@@ -317,7 +334,7 @@ enum KeenableSearchClient {
 
     /// Unwrap the JSON-RPC envelope (optionally SSE-framed) and parse
     /// the tool text. ``nil`` means "malformed / error envelope" —
-    /// the caller degrades to the DuckDuckGo backstop; an empty array
+    /// the caller reports an error; an empty array
     /// is a genuine zero-hit search.
     static func parseKeylessResults(_ data: Data, cap: Int) -> [WebSearchTool.Result]? {
         struct Envelope: Decodable {

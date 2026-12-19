@@ -707,13 +707,8 @@ def _isolate_v2_telemetry_process_state(monkeypatch, tmp_path):
     try:
         from rapid_mlx.telemetry import (
             build_gate,
-            byom_funnel,
-            consent_runtime,
-            model_events,
             posthog_sender,
-            server_start,
             state,
-            track,
         )
     except ImportError:
         yield
@@ -732,14 +727,7 @@ def _isolate_v2_telemetry_process_state(monkeypatch, tmp_path):
         return tmp_path / ".rapid-mlx"
 
     monkeypatch.setattr(state, "_default_telemetry_dir", telemetry_dir)
-    posthog_sender._reset_for_tests()
     build_gate._reset_for_tests()
-    track._reset_for_tests()
-    model_events._reset_for_tests()
-    server_start._reset_for_tests()
-    consent_runtime._reset_runtime_state_for_tests()
-    # The BYOM funnel context (ref_form, preflight) is a process singleton too.
-    byom_funnel._reset_for_tests()
     # Server lane latches are process singletons too: a pending/emitted model
     # event from one test must not suppress the next test's lifecycle event.
     _reset_server_telemetry_latches()
@@ -748,12 +736,6 @@ def _isolate_v2_telemetry_process_state(monkeypatch, tmp_path):
     # Reset explicitly (not via monkeypatch restore) so a latch set by this
     # test — even when it first imported the server — never outlives it.
     _reset_server_telemetry_latches()
-    posthog_sender._reset_for_tests()
-    track._reset_for_tests()
-    model_events._reset_for_tests()
-    server_start._reset_for_tests()
-    consent_runtime._reset_runtime_state_for_tests()
-    byom_funnel._reset_for_tests()
 
 
 # One-time availability probe for the Apple-only ``mlx`` runtime. Nothing
@@ -1030,16 +1012,6 @@ def _isolate_mcp_config_env(monkeypatch):
     """Server lifespans must not initialize the operator's MCP connectors."""
     monkeypatch.delenv("RAPID_MLX_MCP_CONFIG", raising=False)
     monkeypatch.delenv("VLLM_MLX_MCP_CONFIG", raising=False)
-
-
-@pytest.fixture(autouse=True)
-def _isolate_version_check_cache(tmp_path, monkeypatch):
-    """Serve notices must not depend on the operator's cached update status."""
-    from rapid_mlx import _version_check
-
-    monkeypatch.setattr(
-        _version_check, "_cache_path", lambda: tmp_path / "version_check.json"
-    )
 
 
 @pytest.fixture(autouse=True)
