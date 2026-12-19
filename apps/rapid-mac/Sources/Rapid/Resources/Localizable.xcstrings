@@ -17672,12 +17672,12 @@
         }
       }
     },
-    "The bundled engine is missing or could not be verified. Install the full Rapid-MLX Desktop app, then reopen it." : {
+    "The bundled engine is missing or could not be verified. Rebuild the private app with its engine and install it in a fresh location." : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "内置引擎缺失或无法验证。请安装完整版 Rapid-MLX Desktop 应用，然后重新打开。"
+            "value" : "内置引擎缺失或无法验证。请重新构建包含引擎的私有版应用，并将其安装到新位置。"
           }
         }
       }

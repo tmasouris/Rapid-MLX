@@ -1930,7 +1930,7 @@ struct ContentView: View {
                 tone: .error,
                 kicker: String(localized: "SETUP COULDN'T RUN"),
                 title: String(localized: "The engine is unavailable"),
-                message: String(localized: "The bundled engine is missing or could not be verified. Install the full Rapid-MLX Desktop app, then reopen it.")
+                message: String(localized: "The bundled engine is missing or could not be verified. Rebuild the private app with its engine and install it in a fresh location.")
             ) {
                 VStack(alignment: .leading, spacing: RapidTheme.Space.lg) {
                     // Same two branches, same actions, same ordering as
@@ -1956,9 +1956,6 @@ struct ContentView: View {
                         }
                     } else {
                         OnboardingActionLane {
-                            Link("Download full app", destination: URL(string: "https://github.com/raullenchai/Rapid-MLX/releases/latest")!)
-                                .buttonStyle(.onboardingPrimary)
-                                .accessibilityIdentifier("MissingRuntime.DownloadFullApp")
                             Button("Recheck") { recheckEngine() }
                                 .buttonStyle(.onboardingPrimary)
                                 .accessibilityIdentifier("MissingRuntime.Recheck")

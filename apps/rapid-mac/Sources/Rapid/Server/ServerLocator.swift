@@ -1,12 +1,6 @@
 import Foundation
 
 /// Resolves the engine shipped inside the current desktop app.
-/// `RAPID_BIN` remains an explicit developer/test override. Legacy writable
-/// runtime-override installations are never discovered automatically: their
-/// VERSION files do not authenticate the launcher or its Python imports.
-/// Current releases ship the engine inside the signed app's resource seal.
-/// A missing bundle requires reinstalling the full desktop app, or setting
-/// RAPID_BIN explicitly for a developer build.
 enum ServerLocator {
     struct Resolution: Equatable, Sendable {
         let binary: URL

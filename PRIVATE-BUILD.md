@@ -39,6 +39,25 @@ The pull is optional and downloads several GB. Choose a model appropriate for
 your memory. Use a fresh destination for each app build; do not merge an old
 bundle into a new one.
 
+## Troubleshoot an unavailable engine
+
+Desktop verifies its own bundled engine, not the CLI on your PATH. Check the
+installed copy without loading a model:
+
+```bash
+APP="$HOME/Applications/Rapid-MLX Private.app"
+test -x "$APP/Contents/Resources/rapid-mlx/bin/rapid-mlx" || echo "Missing or non-executable engine"
+codesign --verify --deep --strict --verbose=2 "$APP"
+```
+
+If either check fails, quit Desktop, rebuild with `SKIP_SIDECAR=0` and install
+to a fresh destination. Do not copy a CLI into the signed bundle. Older private
+builds also rejected valid ad hoc signatures. Rebuild from the updated source
+even if both checks pass on an affected build. From the repository root, run
+`bash apps/rapid-mac/scripts/check-private-engine.sh` to test the trust policy
+on a temporary fixture. It must accept the intact app and reject a replaced
+engine, printing `true` then `false`.
+
 ## Merge upstream updates into the private branch
 
 Run these commands from the repository root. `origin` is your fork;

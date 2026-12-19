@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-/// The release signing identity is the trust anchor; candidate files never are.
+/// Trust the release signing identity or the running ad hoc app's code hash.
 /// Checking the outer resource seal covers the launcher, Python modules and
 /// native dependencies together, rather than just checking the interpreter.
 enum DesktopRuntimeTrust {
@@ -59,16 +59,11 @@ enum DesktopRuntimeTrust {
     /// Require session authentication at the launch boundary, after asynchronous
     /// preparation. Other helper executables are not managed engines. Keep the
     /// app-relative path intact so changing a symlink cannot change this policy.
-    /// RAPID_BIN is the deliberate, documented developer trust bypass.
     static func verifyBeforeLaunch(
         _ binary: URL,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         authenticateBundle: (URL) -> Bool = authenticateUncached
     ) throws {
-        if let override = environment["RAPID_BIN"], !override.isEmpty,
-           URL(fileURLWithPath: override).resolvingSymlinksInPath() == binary.resolvingSymlinksInPath() {
-            return
-        }
         guard binary.path.hasSuffix(".app/Contents/Resources/rapid-mlx/bin/rapid-mlx") else { return }
         guard session.authenticate(binary, check: { authenticateBundle(binary) }) else { throw LaunchRefused() }
         session.recordLaunch(binary)
@@ -95,14 +90,38 @@ enum DesktopRuntimeTrust {
         and certificate leaf[subject.OU] = "73WQ7ZGSWC" \
         and certificate leaf[field.1.2.840.113635.100.6.1.13] exists
         """
+        let identity = localIdentity(for: binary) ?? releaseIdentity
         var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(releaseIdentity as CFString, [], &requirement) == errSecSuccess,
+        guard SecRequirementCreateWithString(identity as CFString, [], &requirement) == errSecSuccess,
               let requirement else { return false }
         return authenticate(binary, requirement: requirement)
     }
 
-    /// Tests supply the designated requirement of a genuinely signed fixture.
-    /// Production always uses the pinned release identity above.
+        private static func localIdentity(for binary: URL) -> String? {
+          guard let resources = Bundle.main.resourceURL,
+              binary.standardizedFileURL == resources.appendingPathComponent("rapid-mlx/bin/rapid-mlx").standardizedFileURL
+          else { return nil }
+          var running: SecCode?
+          var executable: SecStaticCode?
+          var information: CFDictionary?
+          let adHocSignature: UInt32 = 0x0002
+          guard SecCodeCopySelf([], &running) == errSecSuccess, let running,
+              SecCodeCopyStaticCode(running, [], &executable) == errSecSuccess, let executable,
+              SecCodeCopySigningInformation(executable, [], &information) == errSecSuccess,
+              let info = information as? [String: Any],
+              let flags = info[kSecCodeInfoFlags as String] as? UInt32,
+              flags & adHocSignature != 0,
+              let hash = info[kSecCodeInfoUnique as String] as? Data, !hash.isEmpty
+          else { return nil }
+          let hex = hash.map { String(format: "%02x", $0) }.joined()
+          let identity = "cdhash H\"\(hex)\""
+          var requirement: SecRequirement?
+          guard SecRequirementCreateWithString(identity as CFString, [], &requirement) == errSecSuccess,
+              let requirement, SecCodeCheckValidity(running, [], requirement) == errSecSuccess
+          else { return nil }
+          return identity
+        }
+
     static func authenticate(_ binary: URL, requirement: SecRequirement) -> Bool {
         let resources = binary.deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
